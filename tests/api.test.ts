@@ -399,3 +399,102 @@ describe("edited universe: lasso edits, then save as '<file> Universe Edited v.N
     expect((await call("planner", "GET", "/api/universe")).data).toMatchObject({ baseName: "universe", editsSinceSave: 0, nextFileName: "universe Universe Edited v.2.xlsx" });
   });
 });
+
+describe("coverage on a budget: what everything takes, and where a smaller team works", () => {
+  const runJob = async (body: unknown) => {
+    const started = await call("planner", "POST", "/api/rtm/autopilot", body);
+    expect(started.status).toBe(202);
+    let job: any;
+    for (let i = 0; i < 900; i++) {
+      job = (await call("planner", "GET", `/api/jobs/${started.data.jobId}`)).data;
+      if (job.status === "done" || job.status === "failed") break;
+      await new Promise(r => setTimeout(r, 200));
+    }
+    return job;
+  };
+  it("recommends a team, plans a smaller one on the best areas, and brings the rest back", async () => {
+    // Beirut, Tripoli and Zahle on their real coordinates: about three reps of work.
+    const lines = ["Outlet Code,Outlet Name,Latitude,Longitude,VF"];
+    const town = (tag: string, lat: number, lng: number, n: number) => {
+      const side = Math.ceil(Math.sqrt(n));
+      for (let i = 0; i < n; i++) lines.push(`${tag}${i},${tag} shop ${i},${(lat + (Math.floor(i / side) - side / 2) * 0.0011).toFixed(6)},${(lng + ((i % side) - side / 2) * 0.0013).toFixed(6)},2`);
+    };
+    town("B", 33.889, 35.495, 360); town("T", 34.436, 35.84, 240); town("Z", 33.847, 35.902, 200);
+    const form = new FormData();
+    form.append("file", new Blob([lines.join("\n")], { type: "text/csv" }), "lebanon.csv");
+    expect((await call("planner", "POST", "/api/upload", undefined, form)).status).toBe(200);
+
+    // What everything takes; no budget yet, so no plan.
+    const first = (await call("viewer", "GET", "/api/rtm/coverage")).data;
+    expect(first.universe).toMatchObject({ outlets: 800, heldForBudget: 0 });
+    expect(first.universe.recommendedReps).toBeGreaterThanOrEqual(3);
+    expect(first.universe.minimumReps).toBeLessThanOrEqual(first.universe.recommendedReps);
+    expect(first.plan).toBeNull();
+    expect(first.savedBudget).toBeNull();
+    // The recommended team covers everything.
+    const enough = (await call("viewer", "GET", `/api/rtm/coverage?reps=${first.universe.recommendedReps}`)).data.plan;
+    expect(enough.mode).toBe("all");
+    expect(enough.covered.outlets).toBe(800);
+
+    // One rep: the people decide, and Beirut has the most for each rep-day.
+    const one = (await call("viewer", "GET", "/api/rtm/coverage?reps=1")).data.plan;
+    expect(one).toMatchObject({ mode: "prioritise", basis: "population", populationSource: "grid", budgetReps: 1 });
+    expect(one.covered.outlets).toBeGreaterThan(150);
+    expect(one.covered.outlets).toBeLessThan(500);
+    expect(one.covered.reps).toBeLessThanOrEqual(1.001);
+    expect(one.cities.map((c: any) => c.name)).toEqual(expect.arrayContaining(["Beirut", "Tripoli", "Zahle"]));
+    expect(one.cities[0].name).toBe("Beirut");
+    expect(one.areas.every((a: any) => a.outletIds === undefined && a.points.length > 0)).toBe(true);
+    const chosen: string[] = one.areas.filter((a: any) => a.selected).map((a: any) => a.id);
+    expect(chosen.length).toBeGreaterThan(0);
+
+    // A plan drawn for other outlets or another setup is refused, and nothing is held out.
+    const stale = await runJob({ overrides: {}, coverage: { reps: 1, key: "not-this-plan", areaIds: chosen } });
+    expect(stale.status).toBe("failed");
+    expect(stale.error).toMatch(/changed since/);
+    expect((await call("viewer", "GET", "/api/rtm/coverage")).data.universe.heldForBudget).toBe(0);
+    expect((await call("viewer", "POST", "/api/rtm/autopilot", { overrides: {}, coverage: { reps: 1, key: one.key } })).status).toBe(403);
+
+    // Build for one rep on the chosen areas.
+    const built = await runJob({ overrides: { reps: 1 }, coverage: { reps: 1, key: one.key, query: "", areaIds: chosen } });
+    expect(built.status, built.error).toBe("done");
+    expect(built.result.requiredReps).toBe(1);
+    const all = (await call("viewer", "GET", "/api/outlets")).data as any[];
+    const out = all.filter(o => o.territory === "Excluded");
+    expect(out.length).toBe(800 - one.covered.outlets);
+    expect(out.every(o => o.heldOutReason === "budget" && !o.repId)).toBe(true);
+    expect(all.filter(o => o.repId).length).toBe(one.covered.outlets);
+    const schedules = (await call("viewer", "GET", "/api/schedules")).data as any[];
+    const planned = new Set(schedules.flatMap(s => s.outletIds));
+    expect(out.some(o => planned.has(o.id))).toBe(false);
+
+    // They are not "removed duplicates": that list stays empty, and the budget is remembered.
+    const excluded = (await call("viewer", "GET", "/api/outlets/excluded")).data;
+    expect(excluded.count).toBe(0);
+    expect(excluded.budget.count).toBe(out.length);
+    const after = (await call("viewer", "GET", "/api/rtm/coverage")).data;
+    expect(after.universe).toMatchObject({ outlets: 800, heldForBudget: out.length, recommendedReps: first.universe.recommendedReps });
+    expect(after.savedBudget).toBe(1);
+    // Restoring removed outlets leaves the budget's alone.
+    expect((await call("planner", "POST", "/api/outlets/restore", {})).data.restored).toBe(0);
+    // The same budget asked again starts from the whole universe, not from what is left.
+    const again = (await call("viewer", "GET", "/api/rtm/coverage?reps=1")).data.plan;
+    expect(again.key).toBe(one.key);
+    expect(again.all.outlets).toBe(800);
+    // The journey plan says which outlets are outside the budget.
+    const pjp = await call("viewer", "GET", "/api/export/pjp");
+    expect(pjp.status).toBe(200);
+    const XLSX = await import("xlsx");
+    const sheets = XLSX.read(new Uint8Array(pjp.data as ArrayBuffer), { type: "array" });
+    const statuses = Object.values(sheets.Sheets).flatMap(sh => XLSX.utils.sheet_to_json<any>(sh).flatMap(r => Object.values(r))).filter(v => v === "Outside the budget");
+    expect(statuses.length).toBe(out.length);
+
+    // A viewer cannot bring them back; a planner can, and the budget is forgotten.
+    expect((await call("viewer", "POST", "/api/outlets/restore", { scope: "budget" })).status).toBe(403);
+    expect((await call("planner", "POST", "/api/outlets/restore", { scope: "budget" })).data.restored).toBe(out.length);
+    const back = (await call("viewer", "GET", "/api/rtm/coverage")).data;
+    expect(back.universe.heldForBudget).toBe(0);
+    expect(back.savedBudget).toBeNull();
+    expect((await call("viewer", "GET", "/api/outlets")).data.every((o: any) => o.territory !== "Excluded" && !o.heldOutReason)).toBe(true);
+  }, 240_000);
+});

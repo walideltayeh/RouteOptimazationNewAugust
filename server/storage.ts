@@ -234,6 +234,7 @@ export class MemStorage implements IStorage {
       code: insertOutlet.code ?? null,
       pinnedRoute: insertOutlet.pinnedRoute ?? null,
       channel: insertOutlet.channel ?? null,
+      heldOutReason: insertOutlet.heldOutReason ?? null,
     };
     this.outlets.set(id, outlet);
     return outlet;

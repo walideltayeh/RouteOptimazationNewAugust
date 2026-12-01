@@ -44,6 +44,16 @@ The dashboard opens on **RTM Studio**.
    held out of the plan, not deleted, and *Restore them* puts it back. The
    market, the team size and the visits band are worked out again on what is
    left.
+
+   **Then the team and the budget.** The blueprint states what full coverage
+   takes - *Covering all 3,252 outlets takes 15 reps* - and asks *How many
+   reps are budgeted?* Leave it empty to plan with the recommended team. A
+   number that still covers everything just sets the team size. A number
+   that does not opens the **coverage plan**: the towns and areas those reps
+   should work, ranked by what a rep-day there returns, with the ones the
+   budget covers ticked (see *Coverage on a budget* below). Tick and untick
+   towns or areas to change it; the bar shows how much of the team the
+   ticked areas use.
 2. **Build my RTM.** The whole engine runs as one background job and returns
    a graded plan (A-D) with its KPIs - coverage, visits and km a day, workday
    hours against the shift, route and territory overlap, rep balance, long
@@ -76,6 +86,52 @@ neighbouring day could hand an outlet over without a long drive (a village
 that was most of a day, deleted) is reported, with a button to re-cut that
 rep's days; *Optimize from scratch* is still there for a full re-plan.
 
+**Coverage on a budget.** When the budget holds fewer reps than the market
+needs, stretching them over everything gives days nobody can work. The app
+instead works out where they earn the most (`server/coverage.ts`):
+
+- *Areas.* Outlets within a kilometre of each other are one built-up area: a
+  town. Large towns are cut into districts of about a quarter of a rep's
+  work, small places within a short drive of each other are grouped, and all
+  of them are named after the places on the ground (GeoNames).
+- *Cost.* The rep-days a cycle of an area's visits takes: minutes in the
+  outlets, driving between them, and, for a place away from the town it is
+  worked from, the drive out and back on each day worked there.
+- *Return.* The people the area's outlets serve. People are counted where
+  they live, on a 1 km population grid (WorldPop 2020), and shared among the
+  outlets within 6 km by a retail gravity model (Huff): more to the larger
+  outlets, less the further away they are. Returns diminish - an outlet
+  serving four times the people counts double - and no outlet is counted
+  for more than four times the usual, because the file is not every shop in
+  the market. If most of the file carries sales values, those are the return
+  instead; where there is no grid, town populations are used; where there is
+  neither, selling time alone.
+- *The budget.* Reps are whole people, each based in a town. They are placed
+  one at a time: for every town, the best connected block of areas one more
+  rep there could work is weighed, and the rep goes where that returns the
+  most. A town therefore ends with a whole number of reps and about that much
+  work, its covered part is one piece growing outward from its best district,
+  and a place where a rep would spend less than half the usual share of the
+  day selling (a shop or two a long drive out) is left for a bigger budget.
+
+The panel shows where the reps are based (*5 in Beirut, 1 in Sidon...*), the
+outlets and people covered against the whole universe, a map, and every town
+and area with its outlets, reps, selling share, people and score (100 = the
+universe's average return per rep-day). *Build for N reps* holds the outlets
+outside the chosen areas out of the plan - marked *Outside the budget* in the
+exports, never deleted - and plans the rest for exactly N reps. The result
+says what the budget left out, *Change the budget* reopens the question on
+the whole universe, and *Bring them back* undoes it.
+
+The population and place data are in `server/geodata/` (2.5 MB), built by
+`scripts/build-population.py` (WorldPop, population counts 2020, 1 km,
+UN-adjusted) and `scripts/build-places.py` (GeoNames), both CC BY 4.0. The
+grid covers Lebanon, Syria, Iraq, Jordan, Saudi Arabia, the UAE, Kuwait,
+Qatar, Bahrain, Oman, Egypt, Palestine and Libya; add a country code to the
+scripts and run them to extend it. The figures are modelled estimates: good
+for comparing towns and districts, not single streets. Credit: WorldPop
+(www.worldpop.org, University of Southampton) and GeoNames (www.geonames.org).
+
 **Edited universe.** After deleting or moving outlets with the lasso on the
 Territory Map, *Save edited universe* downloads the list as it stands now as
 `<file> Universe Edited v.N.xlsx`, with each outlet's rep and status. The
@@ -85,7 +141,8 @@ and uploading an edited file carries on from its version.
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/rtm/blueprint` | The blueprint for the outlets loaded; `?days=6,7,1&min=25&max=30&balanceBy=time&hop=4` recomputes it with the planner's edits |
-| `POST /api/rtm/autopilot` | Plan with the blueprint's setup (background job); `{ overrides: {...} }` replaces any field, `reps` fixes the team size |
+| `POST /api/rtm/autopilot` | Plan with the blueprint's setup (background job); `{ overrides: {...} }` replaces any field, `reps` fixes the team size. `{ coverage: { reps, key, areaIds } }` first applies a coverage plan: outlets outside the chosen areas are held out for the budget |
+| `GET /api/rtm/coverage` | What full coverage takes (`universe.recommendedReps`). With `?reps=N`, the coverage plan for a budget of N reps: `mode` (`all` or `prioritise`), where the reps are based (`team`), and every area with its town, outlets, reps, selling share, people, score and whether the budget covers it |
 | `GET /api/plan/scorecard` | Grade, KPIs, checks and per-rep figures of the plan loaded |
 | `GET /api/export/pjp` | The journey-plan workbook |
 | `GET /api/plan/previous` | The plan built before the current one on the same outlet file, as it scored then (`null` if there is none) |
@@ -94,7 +151,7 @@ and uploading an edited file carries on from its version.
 | `GET /api/universe` | The working file, edits since the last save, and the next "Universe Edited" file name |
 | `POST /api/universe/save` | Save the edited universe as `<file> Universe Edited v.N.xlsx` (planners and admins) |
 | `GET /api/outlets/duplicates` | Outlets within 10 m of each other, grouped and rated likely / possible / same location, with which one to keep |
-| `POST /api/outlets/hold-out` | `{ outletIds }`: hold outlets out of the plan without deleting them (duplicates, before the first build); `POST /api/outlets/restore` puts them back |
+| `POST /api/outlets/hold-out` | `{ outletIds }`: hold outlets out of the plan without deleting them (duplicates, before the first build); `POST /api/outlets/restore` puts them back, and with `{ scope: "budget" }` brings back the outlets a budget left out |
 | `POST /api/reps/recut-days` | `{ repIds }`: cut these reps' days again from scratch on the plan's settings |
 | `POST /api/outlets/delete-many`, `POST /api/reps/reassign-outlets` | The lasso's delete and move. Each re-plans the reps it touches keeping their days and returns, per rep, `plan` (`kept` or `recut`), `keptOnDay`, `changedDay` and `placed`; `plan: "recut"` in the body cuts their months from scratch instead |
 
@@ -257,7 +314,7 @@ script, and the map library (the larger part of the app) only when a map
 is opened.
 
 The tests cover the cycle math (`server/cycle.ts`), the day balancer, the
-accounts store, background jobs, the blob store, and the app end to end:
-first-run setup, roles, upload, a background optimization, exports, and a
-pinned route move. GitHub Actions runs typecheck, tests and build on every
+coverage planner, the accounts store, background jobs, the blob store, and
+the app end to end: first-run setup, roles, upload, a background
+optimization, a plan on a budget, exports, and a pinned route move. GitHub Actions runs typecheck, tests and build on every
 push to `main` and every pull request (`.github/workflows/ci.yml`).
