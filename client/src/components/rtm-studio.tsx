@@ -6,6 +6,8 @@ import { Progress } from "@/components/ui/progress";
 import { useToast } from "@/hooks/use-toast";
 import { runJob, type JobProgress } from "@/lib/jobs";
 import DuplicateReview from "@/components/duplicate-review";
+import CoveragePlan, { type CoveragePlanView } from "@/components/coverage-plan";
+import { apiRequest } from "@/lib/queryClient";
 import {
   CloudUpload, Check, CheckCircle2, AlertTriangle, XCircle, Sparkles, MapPinned, Download, RotateCcw,
   Users, Store, CalendarDays, Route, Clock, Layers, Scale, ChevronDown, ChevronUp, Loader2, Map as MapIcon,
@@ -28,6 +30,12 @@ interface Blueprint {
   };
   headcount: HeadcountOption & { options: HeadcountOption[]; reason: string };
   checks: Check[];
+}
+// What covering everything takes, and the plan for a smaller team (server/coverage.ts).
+interface Coverage {
+  universe: { outlets: number; heldForBudget: number; cycleDays: number; recommendedReps: number; reason: string; visitsPerDay: number; minimumReps: number };
+  savedBudget: number | null;
+  plan: CoveragePlanView | null;
 }
 interface RepScore {
   repId: string; name: string; outlets: number; monthlyVisits: number;
@@ -186,6 +194,12 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
   // The planner's edits to the blueprint, applied as overrides on Build.
   const [edits, setEdits] = useState<Partial<{ reps: number; workingDays: number[]; minVisitsPerDay: number; maxVisitsPerDay: number; balanceBy: "visits" | "time"; maxHopKm: number }>>({});
 
+  // The reps the budget holds, as typed: empty means the recommended team.
+  const [budgetText, setBudgetText] = useState("");
+  const budgetTouched = useRef(false);
+  // The areas the planner ticked in the coverage plan; null until they change the app's choice.
+  const [picked, setPicked] = useState<Set<string> | null>(null);
+
   const { data: outlets = [] } = useQuery<{ id: string }[]>({ queryKey: ["/api/outlets"] });
   const { data: schedules = [] } = useQuery<{ id: string }[]>({ queryKey: ["/api/schedules"] });
   const hasOutlets = outlets.length > 0;
@@ -213,21 +227,45 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
     },
     enabled: hasOutlets, staleTime: 0, placeholderData: keepPreviousData,
   });
+  // The budget, a moment after the planner stops typing; then what it covers.
+  const budget = useMemo(() => { const n = parseInt(budgetText, 10); return isFinite(n) && n >= 1 ? Math.min(n, 500) : null; }, [budgetText]);
+  const [debouncedBudget, setDebouncedBudget] = useState<number | null>(null);
+  useEffect(() => { const t = setTimeout(() => setDebouncedBudget(budget), 500); return () => clearTimeout(t); }, [budget]);
+  const { data: coverage, isFetching: covLoading } = useQuery<Coverage>({
+    queryKey: ["/api/rtm/coverage", debouncedQs, debouncedBudget],
+    queryFn: async () => {
+      const q = new URLSearchParams(debouncedQs);
+      if (debouncedBudget) q.set("reps", String(debouncedBudget));
+      const res = await fetch(`/api/rtm/coverage?${q.toString()}`, { credentials: "include" });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.message || "Could not work out the coverage");
+      return res.json();
+    },
+    enabled: hasOutlets, staleTime: 0, placeholderData: keepPreviousData,
+  });
+  const plan = budget !== null && budget === debouncedBudget && coverage?.plan?.budgetReps === budget ? coverage.plan : null;
+  const short = plan?.mode === "prioritise";
+  useEffect(() => { setPicked(null); }, [plan?.key]);
+  // A budget already in force is shown again, until the planner types another.
+  useEffect(() => {
+    if (coverage?.savedBudget && !budgetTouched.current && budgetText === "") setBudgetText(String(coverage.savedBudget));
+  }, [coverage?.savedBudget]);
+  const ticked = useMemo(() => picked ?? new Set((plan?.areas ?? []).filter(a => a.selected).map(a => a.id)), [picked, plan]);
+  const tickedOutlets = useMemo(() => (plan?.areas ?? []).filter(a => ticked.has(a.id)).reduce((n, a) => n + a.outlets, 0), [plan, ticked]);
   const { data: scorecard } = useQuery<Scorecard>({ queryKey: ["/api/plan/scorecard"], enabled: hasPlan, staleTime: 0 });
   const { data: previous } = useQuery<PreviousPlan | null>({ queryKey: ["/api/plan/previous"], enabled: hasPlan, staleTime: 0 });
 
   const setup = useMemo(() => blueprint ? {
-    reps: edits.reps ?? blueprint.headcount.reps,
+    reps: budget ?? edits.reps ?? blueprint.headcount.reps,
     workingDays: edits.workingDays ?? blueprint.setup.workingDays,
     minVisitsPerDay: edits.minVisitsPerDay ?? blueprint.setup.minVisitsPerDay,
     maxVisitsPerDay: edits.maxVisitsPerDay ?? blueprint.setup.maxVisitsPerDay,
     balanceBy: edits.balanceBy ?? blueprint.setup.balanceBy,
     maxHopKm: edits.maxHopKm ?? blueprint.setup.maxHopKm,
-  } : null, [blueprint, edits]);
+  } : null, [blueprint, edits, budget]);
 
   const refreshAll = () => {
     for (const key of ["/api/health", "/api/outlets", "/api/schedules", "/api/reps", "/api/dashboard/metrics", "/api/analysis", "/api/rtm/blueprint",
-      "/api/plan/scorecard", "/api/plan/previous", "/api/plan/calendar", "/api/plan/kpis", "/api/scenarios", "/api/outlets/excluded", "/api/outlets/duplicates", "/api/role-hierarchies", "/api/role-schedules"]) {
+      "/api/rtm/coverage", "/api/plan/scorecard", "/api/plan/previous", "/api/plan/calendar", "/api/plan/kpis", "/api/scenarios", "/api/outlets/excluded", "/api/outlets/duplicates", "/api/role-hierarchies", "/api/role-schedules"]) {
       queryClient.invalidateQueries({ queryKey: [key] });
     }
   };
@@ -252,6 +290,7 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
       }
       setReplan(true);
       setEdits({});
+      setBudgetText(""); budgetTouched.current = false; setPicked(null);
       refreshAll();
       toast({ title: `${fmt(data.analysis?.outlets ?? 0)} outlets loaded`, description: "Your RTM blueprint is ready below." });
     };
@@ -266,14 +305,28 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
     setBuilding({ percent: 0, stage: "Starting", detail: "" });
     // Everything on screen, the team size included: the blueprint the planner
     // is looking at already carries their edits.
-    const overrides: Record<string, unknown> = {
+    let overrides: Record<string, unknown> = {
       workingDays: setup.workingDays, workingDaysPerWeek: setup.workingDays.length,
       minVisitsPerDay: Math.min(setup.minVisitsPerDay, setup.maxVisitsPerDay), maxVisitsPerDay: Math.max(setup.minVisitsPerDay, setup.maxVisitsPerDay),
       balanceBy: setup.balanceBy, maxHopKm: setup.maxHopKm, reps: setup.reps,
       cycleMode: blueprint.setup.cycleMode, cycleWorkingDays: blueprint.setup.cycleWorkingDays,
     };
+    const body: Record<string, unknown> = {};
+    if (budget !== null && plan) {
+      // A budgeted team: the outlets it covers are settled first, and the band and
+      // the rest are then read from those outlets. Only the planner's own changes go along.
+      overrides = {
+        reps: budget, cycleMode: blueprint.setup.cycleMode, cycleWorkingDays: blueprint.setup.cycleWorkingDays,
+        ...(edits.workingDays ? { workingDays: setup.workingDays, workingDaysPerWeek: setup.workingDays.length } : {}),
+        ...(edits.minVisitsPerDay && edits.maxVisitsPerDay ? { minVisitsPerDay: Math.min(setup.minVisitsPerDay, setup.maxVisitsPerDay), maxVisitsPerDay: Math.max(setup.minVisitsPerDay, setup.maxVisitsPerDay) } : {}),
+        ...(edits.balanceBy ? { balanceBy: setup.balanceBy } : {}),
+        ...(edits.maxHopKm ? { maxHopKm: setup.maxHopKm } : {}),
+      };
+      body.coverage = { reps: budget, key: plan.key, query: debouncedQs, ...(short ? { areaIds: Array.from(ticked) } : {}) };
+    }
+    body.overrides = overrides;
     try {
-      const result: any = await runJob("/api/rtm/autopilot", { overrides }, p => setBuilding(p));
+      const result: any = await runJob("/api/rtm/autopilot", body, p => setBuilding(p));
       if (result && (result.success === false || result.message?.startsWith?.("Failed"))) throw new Error(result.message);
       setReplan(false);
       refreshAll();
@@ -283,6 +336,18 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
       toast({ title: "The plan could not be built", description: (err as Error).message, variant: "destructive" });
     } finally {
       setBuilding(null);
+    }
+  };
+
+  // Put back what an earlier budget left out; the next build plans all of it.
+  const bringBack = async () => {
+    try {
+      const r = await (await apiRequest("POST", "/api/outlets/restore", { scope: "budget" })).json() as { restored: number };
+      budgetTouched.current = true; setBudgetText(""); setPicked(null);
+      refreshAll();
+      toast({ title: `${fmt(r.restored)} outlets are back`, description: "Build to put them in the plan." });
+    } catch (err) {
+      toast({ title: "Could not bring them back", description: (err as Error).message, variant: "destructive" });
     }
   };
 
@@ -370,6 +435,66 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
             <div className="grid gap-5 lg:grid-cols-5" data-testid="rtm-blueprint">
               {/* First, what the file holds twice: removed here, before anything is planned. */}
               <DuplicateReview canEdit={canEdit} onChanged={refreshAll} />
+
+              {/* Then the team: what everything takes, what the budget holds, and where a smaller team should work. */}
+              <div className="rounded-xl border bg-card p-4 shadow-xs lg:col-span-5" data-testid="rtm-team">
+                <div className="flex items-center gap-2 text-sm font-medium"><Users className="h-4 w-4 text-muted-foreground" /> Team size</div>
+                <div className="mt-2 grid gap-5 lg:grid-cols-5">
+                  <div className="lg:col-span-3">
+                    <p className="text-[15px] leading-relaxed text-foreground" data-testid="rtm-full-coverage">
+                      Covering all <strong>{fmt(coverage?.universe.outlets ?? blueprint.market.active)} outlets</strong> takes{" "}
+                      <strong>{coverage?.universe.recommendedReps ?? blueprint.headcount.reps} reps</strong>.
+                    </p>
+                    <p className="mt-1 text-xs text-muted-foreground">{coverage?.universe.reason ?? blueprint.headcount.reason}</p>
+                    {budget === null && !(coverage?.universe.heldForBudget) && (
+                      <div className="mt-3 flex flex-wrap gap-2" data-testid="rtm-headcount-options">
+                        {blueprint.headcount.options.map(o => (
+                          <button key={o.reps} type="button" onClick={() => setEdits(e => ({ ...e, reps: o.reps }))}
+                            className={`rounded-lg border px-3 py-1.5 text-left text-sm transition ${setup!.reps === o.reps ? "border-primary bg-primary/[0.06] font-semibold text-foreground ring-2 ring-primary/15" : "border-border bg-card hover:border-input hover:bg-muted/50"}`}
+                            data-testid={`rtm-reps-${o.reps}`}>
+                            {o.reps} rep{o.reps === 1 ? "" : "s"}
+                            <span className="block text-xs font-normal text-muted-foreground">{o.visitsPerDay} visits a day{o.reps === blueprint.headcount.reps ? " · recommended" : ""}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div className="lg:col-span-2">
+                    <label htmlFor="rtm-budget" className="text-sm font-medium text-foreground">How many reps are budgeted?</label>
+                    <div className="mt-1.5 flex items-center gap-2 text-sm">
+                      <input id="rtm-budget" type="number" min={1} max={500} inputMode="numeric" value={budgetText} disabled={!canEdit}
+                        placeholder={String(coverage?.universe.recommendedReps ?? blueprint.headcount.reps)}
+                        onChange={e => { budgetTouched.current = true; setBudgetText(e.target.value.replace(/[^0-9]/g, "").slice(0, 3)); }}
+                        className="h-9 w-20 rounded-lg border border-input bg-card px-2.5 tabular-nums shadow-xs focus:border-primary/60 focus:outline-none focus:ring-4 focus:ring-primary/10" data-testid="rtm-budget" />
+                      <span className="text-muted-foreground">reps</span>
+                      {budgetText !== "" && <Button variant="ghost" size="sm" onClick={() => { budgetTouched.current = true; setBudgetText(""); }}>Clear</Button>}
+                    </div>
+                    <p className="mt-2 text-xs leading-relaxed text-muted-foreground" data-testid="rtm-budget-status">
+                      {budget === null ? "Leave it empty to plan with the recommended team. With fewer reps than that, the app works out which towns and areas to cover first."
+                        : !plan ? <span className="inline-flex items-center gap-1.5"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Working out what {budget} rep{budget === 1 ? "" : "s"} can cover…</span>
+                        : short ? `Not enough for everything. Below is what ${budget} rep${budget === 1 ? "" : "s"} can cover, where it returns the most.`
+                        : budget > (coverage?.universe.recommendedReps ?? 0) ? `More than the work needs: every outlet is covered, with lighter days of about ${plan.hoursPerDayIfAll} hours.`
+                        : budget === coverage?.universe.recommendedReps ? "That is the recommended team: every outlet is covered."
+                        : `${budget} rep${budget === 1 ? "" : "s"} can still cover every outlet, with fuller days: about ${plan.hoursPerDayIfAll} hours on average.`}
+                    </p>
+                  </div>
+                </div>
+                {!!coverage?.universe.heldForBudget && !short && (
+                  <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-warning/30 bg-warning/[0.06] px-3 py-2 text-sm" data-testid="rtm-budget-held">
+                    <span>
+                      <strong>{fmt(coverage.universe.heldForBudget)} outlets</strong> are outside the plan{coverage.savedBudget ? ` from a budget of ${coverage.savedBudget} reps` : " from an earlier budget"}.
+                      {budget !== null && plan ? " Building brings them back." : ""}
+                    </span>
+                    {canEdit && !(budget !== null && plan) && <Button variant="outline" size="sm" onClick={bringBack} data-testid="rtm-budget-restore">Bring them back</Button>}
+                  </div>
+                )}
+                {short && plan && (
+                  <div className="mt-4 border-t pt-4">
+                    <CoveragePlan plan={plan} picked={ticked} onPick={setPicked} canEdit={canEdit} />
+                  </div>
+                )}
+              </div>
+
               <div className="space-y-4 lg:col-span-2">
                 <div>
                   <p className="eyebrow">Your market</p>
@@ -396,22 +521,6 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
 
               <div className="space-y-4 lg:col-span-3">
                 <p className="eyebrow">Recommended setup <span className="font-normal normal-case tracking-normal">· change anything before you build</span></p>
-
-                {/* team size */}
-                <div className="rounded-xl border bg-card p-3.5 shadow-xs">
-                  <div className="flex items-center gap-2 text-sm font-medium"><Users className="h-4 w-4 text-muted-foreground" /> Team size</div>
-                  <div className="mt-2 flex flex-wrap gap-2" data-testid="rtm-headcount-options">
-                    {blueprint.headcount.options.map(o => (
-                      <button key={o.reps} type="button" onClick={() => setEdits(e => ({ ...e, reps: o.reps }))}
-                        className={`rounded-lg border px-3 py-1.5 text-left text-sm transition ${setup!.reps === o.reps ? "border-primary bg-primary/[0.06] font-semibold text-foreground ring-2 ring-primary/15" : "border-border bg-card hover:border-input hover:bg-muted/50"}`}
-                        data-testid={`rtm-reps-${o.reps}`}>
-                        {o.reps} rep{o.reps === 1 ? "" : "s"}
-                        <span className="block text-xs font-normal text-muted-foreground">{o.visitsPerDay} visits a day{o.reps === blueprint.headcount.reps ? " · recommended" : ""}</span>
-                      </button>
-                    ))}
-                  </div>
-                  <p className="mt-2 text-xs text-muted-foreground">{blueprint.headcount.reason}</p>
-                </div>
 
                 <div className="grid gap-3 sm:grid-cols-2">
                   {/* working week */}
@@ -471,18 +580,19 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
                   </div>
                 </div>
 
-                <div className="flex items-start gap-3 rounded-xl border border-primary/15 bg-primary/[0.04] px-4 py-3 text-sm leading-relaxed" data-testid="rtm-workday">
+                {budget === null && <div className="flex items-start gap-3 rounded-xl border border-primary/15 bg-primary/[0.04] px-4 py-3 text-sm leading-relaxed" data-testid="rtm-workday">
                   <Clock className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
                   <span>
                     A typical day: <strong>{blueprint.headcount.visitsPerDay}</strong> calls of about {Math.round(blueprint.workload.callMinutes)} min, plus driving,
                     is about <strong>{blueprint.workload.dayHoursAtBand} h</strong> of an {blueprint.workload.shiftHours}-hour shift.
                     {" "}Distances: {blueprint.setup.distanceMode === "road" ? "real roads" : "straight line"}; longest drive between calls {setup!.maxHopKm} km.
                   </span>
-                </div>
+                </div>}
 
                 <div className="flex flex-wrap items-center gap-3">
-                  <Button variant="brand" size="lg" className="px-6" onClick={build} disabled={!canEdit || bpLoading || choiceQs !== debouncedQs} data-testid="rtm-build">
-                    <Sparkles className="h-4 w-4" /> Build my RTM
+                  <Button variant="brand" size="lg" className="px-6" onClick={build} data-testid="rtm-build"
+                    disabled={!canEdit || bpLoading || choiceQs !== debouncedQs || (budget !== null && (!plan || covLoading)) || (short && tickedOutlets === 0)}>
+                    <Sparkles className="h-4 w-4" /> {budget !== null && plan ? `Build for ${budget} rep${budget === 1 ? "" : "s"}${short ? ` · ${fmt(tickedOutlets)} outlets` : ""}` : "Build my RTM"}
                   </Button>
                   {hasPlan && <Button variant="ghost" className="" onClick={() => setReplan(false)}>Back to the current plan</Button>}
                   {canEdit && <Button variant="ghost" className="" onClick={() => fileInput.current?.click()}>Upload a different file</Button>}
@@ -514,6 +624,16 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
                 {canEdit && <Button variant="ghost" className="" onClick={() => setReplan(true)} data-testid="rtm-replan"><RotateCcw className="h-4 w-4" /> Re-plan</Button>}
               </div>
             </div>
+
+            {!!coverage?.universe.heldForBudget && (
+              <div className="flex flex-wrap items-center gap-3 rounded-xl border border-primary/15 bg-primary/[0.04] px-4 py-3 text-sm" data-testid="rtm-budget-note">
+                <span>
+                  A plan on a budget{coverage.savedBudget ? ` of ${coverage.savedBudget} reps` : ""}: it covers <strong>{fmt(coverage.universe.outlets - coverage.universe.heldForBudget)}</strong> of {fmt(coverage.universe.outlets)} outlets,
+                  the towns and areas where the team returns the most. {fmt(coverage.universe.heldForBudget)} are outside it; covering everything takes {coverage.universe.recommendedReps} reps.
+                </span>
+                {canEdit && <Button variant="outline" size="sm" onClick={() => setReplan(true)}>Change the budget</Button>}
+              </div>
+            )}
 
             {previous && <AgainstPrevious now={scorecard} before={previous} />}
 

@@ -12,7 +12,7 @@ import type { Scorecard } from "./scorecard";
 
 export interface PjpOutlet {
   id: string; name: string; code?: string | null; channel?: string | null; latitude: number; longitude: number;
-  visitFrequency: number; timePerVisit?: number | null; territory?: string | null; geoStatus?: string | null; repId?: string | null;
+  visitFrequency: number; timePerVisit?: number | null; territory?: string | null; heldOutReason?: string | null; geoStatus?: string | null; repId?: string | null;
 }
 export interface PjpCell { repId: string; week: number; dayOfWeek: number; outletIds: string[]; routeOrder?: string[] | null; totalDistance?: number | null; driveMinutes?: number | null }
 export interface PjpInputs {
@@ -135,7 +135,7 @@ export function buildPjpWorkbook(inp: PjpInputs): Buffer {
   const master: (string | number | null)[][] = [["Outlet code", "Outlet name", "Channel", "Visits a month", "Latitude", "Longitude", "Rep", "Visit days", "Status", "Map"]];
   for (const o of inp.outlets) {
     const e = daysOf.get(o.id);
-    const status = o.territory === "Excluded" ? "Excluded" : (o.geoStatus === "offset" || o.territory === "Needs Review") ? "Held for review" : e ? "Planned" : "Not planned";
+    const status = o.territory === "Excluded" ? (o.heldOutReason === "budget" ? "Outside the budget" : "Excluded") : (o.geoStatus === "offset" || o.territory === "Needs Review") ? "Held for review" : e ? "Planned" : "Not planned";
     master.push([o.code ?? "", o.name, o.channel ?? "", o.visitFrequency, o.latitude, o.longitude, e?.rep ?? "", e ? Array.from(e.slots).join(", ") : "", status, mapLink(o.latitude, o.longitude)]);
   }
   XLSX.utils.book_append_sheet(wb, sheet(master, [12, 32, 16, 8, 11, 11, 14, 40, 14, 6], { col: 9, fromRow: 1 }), sheetName("Outlet Master", used));

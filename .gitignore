@@ -8,3 +8,7 @@ vite.config.ts.*
 .env.local
 
 data/
+
+# Downloads the geodata build scripts keep between runs
+.places-cache/
+.population-cache/

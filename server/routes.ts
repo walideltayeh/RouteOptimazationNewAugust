@@ -10,6 +10,9 @@ import { solveBalancedGroups } from "./balanced-solver";
 import { detectGeoOutliers, type GeoOutlier } from "./geo-outliers";
 import { classifyChannel, callMinutesFor, chooseHeadcount, kthNeighbourKm, DEFAULT_WORKDAY, dayMinutes, guessWorkingWeek, median } from "./rtm";
 import { buildBlueprint } from "./blueprint";
+import { planCoverage, type CoveragePlan } from "./coverage";
+import { placesNear } from "./places";
+import { populationNear } from "./population";
 import { scorePlan, overlapShare } from "./scorecard";
 import { relieveOverloadedDays, type RelieveResult } from "./month-polish";
 import { bandsFromCells, cycleCellOf, placeArrivals, removeOutlet, type StoredCell } from "./keep-days";
@@ -17,6 +20,21 @@ import { buildPjpWorkbook } from "./pjp-export";
 import { orderStops } from "./route-order";
 import { buildUniverseWorkbook, editedBaseName, editedVersionOf, editedFileName } from "./universe-export";
 const UPLOAD_META_KEY = "upload-meta";
+
+// An outlet held out because it lies outside the areas a budgeted team covers,
+// not because the planner removed it.
+const BUDGET = "budget";
+const isBudgetHeld = (o: { territory?: string | null; heldOutReason?: string | null }) => o.territory === 'Excluded' && o.heldOutReason === BUDGET;
+// The budget the coverage in force was drawn for, kept with the upload facts.
+async function rememberBudget(coverage: { reps: number; covered: number; left: number; at: string } | null) {
+  try {
+    const meta = JSON.parse((await loadBlob(UPLOAD_META_KEY)) || "null") ?? { fileName: null };
+    if (coverage) meta.coverage = coverage; else delete meta.coverage;
+    await saveBlob(UPLOAD_META_KEY, JSON.stringify(meta));
+  } catch (err) {
+    console.error("[coverage] could not save the budget:", (err as Error).message);
+  }
+}
 
 // Outlets deleted or moved to another rep since the universe was last saved,
 // counted with the upload facts so the "Save edited universe" button can say
@@ -4056,21 +4074,30 @@ export async function registerRoutes(app: Express): Promise<Server> {
   };
 
   // Outlets currently held out of the plan, and the way to put them back.
+  // Two kinds: the ones the planner removed (duplicates, outliers), and the
+  // ones outside the areas a budgeted team covers. The second kind belongs
+  // to the coverage plan and is counted apart.
   app.get("/api/outlets/excluded", async (_req, res) => {
     const all = await storage.getOutlets();
-    const held = all.filter(o => o.territory === 'Excluded');
-    res.json({ count: held.length, outlets: held.map(o => ({ id: o.id, name: o.name, code: o.code ?? null, address: o.address })) });
+    const held = all.filter(o => o.territory === 'Excluded' && o.heldOutReason !== BUDGET);
+    res.json({
+      count: held.length, outlets: held.map(o => ({ id: o.id, name: o.name, code: o.code ?? null, address: o.address })),
+      budget: { count: all.filter(isBudgetHeld).length },
+    });
   });
   app.post("/api/outlets/restore", async (req, res) => {
     const ids: string[] | null = Array.isArray(req.body?.outletIds) ? req.body.outletIds.filter((x: unknown) => typeof x === 'string') : null;
+    const budget = req.body?.scope === 'budget';
     const all = await storage.getOutlets();
     let restored = 0;
     for (const o of all) {
       if (o.territory !== 'Excluded') continue;
-      if (ids && !ids.includes(o.id)) continue;
-      await storage.updateOutlet(o.id, { territory: null });
+      // By id, whatever the reason; otherwise one kind or the other.
+      if (ids ? !ids.includes(o.id) : isBudgetHeld(o) !== budget) continue;
+      await storage.updateOutlet(o.id, { territory: null, heldOutReason: null });
       restored++;
     }
+    if (budget) await rememberBudget(null);
     await storage.flush();
     res.json({ restored, message: `${restored} outlet(s) restored; run Optimize to put them back in the plan.` });
   });
@@ -4089,8 +4116,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const baselines = affected.length > 0 ? await monthBaselines(affected) : undefined;
       let heldOut = 0;
       for (const o of await storage.getOutlets()) {
-        if (!idSet.has(o.id) || o.territory === 'Excluded') continue;
-        await storage.updateOutlet(o.id, { territory: 'Excluded', cluster: null, repId: null });
+        if (!idSet.has(o.id) || (o.territory === 'Excluded' && !isBudgetHeld(o))) continue;
+        await storage.updateOutlet(o.id, { territory: 'Excluded', heldOutReason: null, cluster: null, repId: null });
         heldOut++;
       }
       let repsReworked: Awaited<ReturnType<typeof regenerateSchedulesForReps>> = [];
@@ -4512,12 +4539,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // of them was removed. Matching by identity alone held out both.
       const previouslyHeld = (await storage.getOutlets()).filter(o => o.territory === 'Excluded');
       const spotKey = (o: { name: string; latitude: number; longitude: number }) => `${o.name.trim().toLowerCase()}|${o.latitude.toFixed(5)}|${o.longitude.toFixed(5)}`;
-      const heldByCode = new Map<string, number>();
-      const heldBySpot = new Map<string, number>();
+      // Each held row with why it was held: a duplicate stays a duplicate, and
+      // an outlet outside the budget stays that.
+      const heldByCode = new Map<string, (string | null)[]>();
+      const heldBySpot = new Map<string, (string | null)[]>();
+      const note = (m: Map<string, (string | null)[]>, k: string, why: string | null) => { const l = m.get(k); if (l) l.push(why); else m.set(k, [why]); };
       for (const o of previouslyHeld) {
         const code = (o.code || '').trim();
-        if (code) heldByCode.set(code, (heldByCode.get(code) ?? 0) + 1);
-        else heldBySpot.set(spotKey(o), (heldBySpot.get(spotKey(o)) ?? 0) + 1);
+        if (code) note(heldByCode, code, o.heldOutReason ?? null); else note(heldBySpot, spotKey(o), o.heldOutReason ?? null);
       }
       await storage.deleteAllOutlets();
 
@@ -4526,11 +4555,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       let carriedOver = 0;
       for (const o of createdOutlets) {
         const code = (o.code || '').trim();
-        let hold = false;
-        if (code && (heldByCode.get(code) ?? 0) > 0) { heldByCode.set(code, heldByCode.get(code)! - 1); hold = true; }
-        else if (!code && (heldBySpot.get(spotKey(o)) ?? 0) > 0) { heldBySpot.set(spotKey(o), heldBySpot.get(spotKey(o))! - 1); hold = true; }
-        if (hold) {
-          await storage.updateOutlet(o.id, { territory: 'Excluded', repId: null, cluster: null });
+        const waiting = code ? heldByCode.get(code) : heldBySpot.get(spotKey(o));
+        if (waiting && waiting.length > 0) {
+          await storage.updateOutlet(o.id, { territory: 'Excluded', heldOutReason: waiting.shift() ?? null, repId: null, cluster: null });
           carriedOver++;
         }
       }
@@ -4917,7 +4944,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return {
           'Rep': rep?.name ?? '',
           'Rep Code': rep?.code ?? '',
-          'Territory': rep ? (rep.territory || rep.name) : (o.territory === 'Excluded' ? 'Held out' : o.territory === 'Needs Review' ? 'Needs review' : 'Unassigned'),
+          'Territory': rep ? (rep.territory || rep.name) : (isBudgetHeld(o) ? 'Outside the budget' : o.territory === 'Excluded' ? 'Held out' : o.territory === 'Needs Review' ? 'Needs review' : 'Unassigned'),
           'Outlet Code': o.code || '',
           'Outlet Name': o.name,
           'Address': o.address || '',
@@ -4927,7 +4954,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           'Visits in Plan': (cellsOf.get(o.id) || []).length,
           'Route Days': routeDays(o),
           'Value': o.value ?? '',
-          'Status': o.territory === 'Excluded' ? 'Held out (duplicate)' : o.territory === 'Needs Review' ? 'Needs review (far from the area)' : rep ? 'Assigned' : 'Unassigned',
+          'Status': isBudgetHeld(o) ? 'Outside the plan (budget)' : o.territory === 'Excluded' ? 'Held out (duplicate)' : o.territory === 'Needs Review' ? 'Needs review (far from the area)' : rep ? 'Assigned' : 'Unassigned',
         };
       };
       const outletCols = [
@@ -5613,11 +5640,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         ...(includeExcluded ? [] : allStoredOutlets.filter(o => o.territory === 'Excluded').map(o => o.id)),
       ]));
       const excludedSet = new Set(excludedOutletIds);
+      const heldForBudgetNow = allStoredOutlets.filter(o => excludedSet.has(o.id) && isBudgetHeld(o)).length;
       const selectedOutlets = allStoredOutlets.filter(o => !excludedSet.has(o.id));
       if (excludedOutletIds.length > 0) console.log(`[exclude] ${excludedOutletIds.length} outlet(s) held out of this run (${requestedExclusions.length} new)`);
       for (const o of allStoredOutlets) {
         if (excludedSet.has(o.id)) {
-          await storage.updateOutlet(o.id, { territory: 'Excluded', cluster: null, repId: null });
+          // Why it was held stays as it was; one held for the first time here is the planner's own.
+          await storage.updateOutlet(o.id, { territory: 'Excluded', heldOutReason: o.territory === 'Excluded' ? o.heldOutReason ?? null : null, cluster: null, repId: null });
+        } else if (o.heldOutReason) {
+          await storage.updateOutlet(o.id, { heldOutReason: null });
         }
       }
 
@@ -6387,7 +6418,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           maxVisitsPerDay,
           estimatedReps: finalRequiredReps
         },
-        message: `Plan ready: ${finalRequiredReps} rep${finalRequiredReps === 1 ? '' : 's'}, ${(await storage.getSchedules()).length} day routes, ${outlets.length.toLocaleString('en-US')} outlets and ${totalWeeklyVisits.toLocaleString('en-US')} visits a month (${minVisitsPerDay}-${maxVisitsPerDay} a day).${excludedOutletIds.length > 0 ? ` ${excludedOutletIds.length} outlets excluded per user selection.` : ''}${totalRoleSchedules > 0 ? ` ${totalRoleSchedules} role schedules generated.` : ''}`
+        message: `Plan ready: ${finalRequiredReps} rep${finalRequiredReps === 1 ? '' : 's'}, ${(await storage.getSchedules()).length} day routes, ${outlets.length.toLocaleString('en-US')} outlets and ${totalWeeklyVisits.toLocaleString('en-US')} visits a month (${minVisitsPerDay}-${maxVisitsPerDay} a day).${heldForBudgetNow > 0 ? ` ${heldForBudgetNow.toLocaleString('en-US')} outlets are outside the budget.` : ''}${excludedOutletIds.length - heldForBudgetNow > 0 ? ` ${excludedOutletIds.length - heldForBudgetNow} outlets excluded per user selection.` : ''}${totalRoleSchedules > 0 ? ` ${totalRoleSchedules} role schedules generated.` : ''}`
       });
 
     } catch (error) {
@@ -6399,10 +6430,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/optimize", asJob('optimize', runOptimize));
 
   // The blueprint for the outlets in storage: what to plan, before planning.
-  async function currentBlueprint(choice?: Parameters<typeof buildBlueprint>[0]["choice"], fromDataOnly = false) {
+  async function currentBlueprint(choice?: Parameters<typeof buildBlueprint>[0]["choice"], fromDataOnly = false, outlets?: Outlet[]) {
     const meta = await loadBlob(UPLOAD_META_KEY).then(t => (t ? JSON.parse(t) : null)).catch(() => null);
     return buildBlueprint({
-      outlets: await storage.getOutlets(),
+      outlets: outlets ?? await storage.getOutlets(),
       saved: fromDataOnly && planSettings ? { ...planSettings, bandAuto: true, hopAuto: true } : planSettings,
       upload: meta,
       roadServer: osrmConfigured(),
@@ -6430,12 +6461,115 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // ---- Coverage on a budget ------------------------------------------------
+  // What covering everything takes, and where a smaller team earns the most.
+  // The universe is everything in the plan plus what an earlier budget left
+  // out: asking again with another number starts from all of it.
+  type CoverageChoice = Parameters<typeof buildBlueprint>[0]["choice"];
+  const coverageCache = new Map<string, CoveragePlan>();
+  async function coverageFor(reps: number | null, choice?: CoverageChoice) {
+    const all = await storage.getOutlets();
+    const asActive = all.map(o => (isBudgetHeld(o) ? { ...o, territory: null } : o));
+    const bp = await currentBlueprint(choice, false, asActive);
+    const universe = asActive.filter(o => o.territory !== 'Excluded' && !(o.geoStatus === 'offset' || o.territory === 'Needs Review'));
+    const cycleDays = bp.setup.cycleWorkingDays || bp.setup.workingDays.length * 4;
+    // The planner's own band holds the days to its ceiling; a band read from the workload is read again for what is covered.
+    const maxVisitsPerDay = bp.setup.bandSource === 'workload' ? undefined : bp.setup.maxVisitsPerDay;
+    const budget = reps ?? bp.headcount.reps;
+    let h = 0;
+    for (const o of universe) { const str = `${o.id}:${o.latitude}:${o.longitude}:${o.visitFrequency}:${o.timePerVisit}:${o.channel ?? ''}:${o.value ?? ''}`; for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0; }
+    const key = `${universe.length}.${h}.${budget}.${cycleDays}.${maxVisitsPerDay ?? 0}.${bp.headcount.reps}`;
+    let plan = coverageCache.get(key);
+    if (!plan) {
+      let minLat = Infinity, minLng = Infinity, maxLat = -Infinity, maxLng = -Infinity;
+      for (const o of universe) { minLat = Math.min(minLat, o.latitude); maxLat = Math.max(maxLat, o.latitude); minLng = Math.min(minLng, o.longitude); maxLng = Math.max(maxLng, o.longitude); }
+      const started = Date.now();
+      plan = planCoverage({
+        outlets: universe.map(o => ({ id: o.id, latitude: o.latitude, longitude: o.longitude, visitFrequency: o.visitFrequency, callMinutes: callMinutesFor(o, 15, true), value: o.value })),
+        places: universe.length ? placesNear(minLat, minLng, maxLat, maxLng) : [],
+        population: universe.length ? populationNear(minLat, minLng, maxLat, maxLng) : [],
+        budgetReps: budget, cycleDays, maxVisitsPerDay,
+        // The team size the blueprint recommends covers everything, by the app's own word.
+        coverAllFrom: bp.headcount.reps,
+      });
+      console.log(`[coverage] ${universe.length} outlets, budget ${budget} of ${bp.headcount.reps}: ${plan.mode}, ${plan.covered.outlets} covered in ${plan.covered.areas} of ${plan.areas.length} areas (${Date.now() - started} ms)`);
+      if (coverageCache.size >= 6) coverageCache.delete(coverageCache.keys().next().value as string);
+      coverageCache.set(key, plan);
+    }
+    return { plan, key, bp, universe, heldForBudget: all.filter(isBudgetHeld).length };
+  }
+  /** Hold out what the chosen areas leave, and bring back what they take in. */
+  async function applyCoverage(reps: number, areaIds: string[] | null, key: string | null, choice?: CoverageChoice):
+    Promise<{ ok: true; reps: number; covered: number; left: number } | { ok: false; message: string }> {
+    if (!isFinite(reps) || reps < 1) return { ok: false, message: "The budget must be at least one rep." };
+    const c = await coverageFor(Math.floor(reps), choice);
+    if (key && key !== c.key) return { ok: false, message: "The outlets or the setup changed since this coverage plan was drawn. Look at it again, then build." };
+    const known = new Set(c.plan.areas.map(a => a.id));
+    if (areaIds && areaIds.some(id => !known.has(id))) return { ok: false, message: "The coverage plan has changed. Look at it again, then build." };
+    const chosen = areaIds ? new Set(areaIds) : null;
+    const keep = new Set<string>();
+    for (const a of c.plan.areas) if (chosen ? chosen.has(a.id) : a.selected) for (const id of a.outletIds) keep.add(id);
+    if (keep.size === 0) return { ok: false, message: "Choose at least one area to cover." };
+    let left = 0;
+    const heldNow = new Set((await storage.getOutlets()).filter(o => o.territory === 'Excluded').map(o => o.id));
+    for (const o of c.universe) {
+      const held = heldNow.has(o.id);
+      if (keep.has(o.id)) { if (held) await storage.updateOutlet(o.id, { territory: null, heldOutReason: null }); }
+      else { left++; if (!held) await storage.updateOutlet(o.id, { territory: 'Excluded', heldOutReason: BUDGET, cluster: null, repId: null }); }
+    }
+    await rememberBudget(left > 0 ? { reps: Math.floor(reps), covered: keep.size, left, at: new Date().toISOString() } : null);
+    await storage.flush();
+    return { ok: true, reps: Math.floor(reps), covered: keep.size, left };
+  }
+  app.get("/api/rtm/coverage", async (req, res) => {
+    try {
+      if ((await storage.getOutlets()).length === 0) return res.status(404).json({ message: "Upload an outlet list first." });
+      const asked = parseInt(String(req.query.reps ?? ''), 10);
+      const reps = isFinite(asked) && asked >= 1 ? Math.min(asked, 500) : null;
+      const { plan, key, bp, universe, heldForBudget } = await coverageFor(reps, blueprintChoice(req.query as Record<string, unknown>));
+      const meta = await loadBlob(UPLOAD_META_KEY).then(t => (t ? JSON.parse(t) : null)).catch(() => null);
+      // A sample of each area's outlets, for the map: every k-th, so the whole is a few thousand points.
+      const stride = Math.max(1, Math.ceil(universe.length / 5000));
+      const byId = new Map(universe.map(o => [o.id, o]));
+      res.json({
+        universe: {
+          outlets: universe.length, heldForBudget, cycleDays: plan.cycleDays,
+          recommendedReps: bp.headcount.reps, reason: bp.headcount.reason, visitsPerDay: bp.headcount.visitsPerDay,
+          // The fewest reps who could still visit everything inside the shift, with fuller days.
+          minimumReps: Math.min(bp.headcount.reps, plan.minimumReps),
+        },
+        savedBudget: heldForBudget > 0 && meta?.coverage?.reps ? meta.coverage.reps : null,
+        plan: reps === null ? null : {
+          ...plan, key,
+          areas: plan.areas.map(({ outletIds, ...a }) => ({
+            ...a,
+            points: outletIds.filter((_, i) => i % stride === 0).map(id => { const o = byId.get(id)!; return [Math.round(o.latitude * 1e4) / 1e4, Math.round(o.longitude * 1e4) / 1e4]; }),
+          })),
+        },
+      });
+    } catch (error) {
+      console.error("Coverage error:", error);
+      res.status(500).json({ message: "Failed to work out the coverage plan" });
+    }
+  });
+
   // One click: plan the uploaded universe with the blueprint's setup, any
   // field the caller sends in `overrides` replacing the blueprint's own.
   app.post("/api/rtm/autopilot", asJob('optimize', async (req: Request, res: Response) => {
     if ((await storage.getOutlets()).length === 0) return res.status(400).json({ message: "Upload an outlet list first." });
-    const bp = await currentBlueprint();
     const overrides = (req.body && typeof req.body.overrides === 'object' && req.body.overrides) || {};
+    // A budgeted team: first the outlets it covers, then the plan for those.
+    const cover = req.body && typeof req.body.coverage === 'object' && req.body.coverage ? req.body.coverage : null;
+    if (cover) {
+      const applied = await applyCoverage(Number(cover.reps), Array.isArray(cover.areaIds) ? cover.areaIds.filter((x: unknown) => typeof x === 'string') : null,
+        typeof cover.key === 'string' ? cover.key : null,
+        // The same choices the coverage plan on screen was drawn with.
+        blueprintChoice(Object.fromEntries(new URLSearchParams(typeof cover.query === 'string' ? cover.query : ''))));
+      if (!applied.ok) return res.status(409).json({ message: applied.message });
+      overrides.reps = applied.reps;
+      console.log(`[coverage] budget ${applied.reps} reps: ${applied.covered} outlets covered, ${applied.left} outside the plan`);
+    }
+    const bp = await currentBlueprint();
     req.body = { ...bp.body, ...overrides, progressId: req.body?.progressId, autopilot: true };
     // Was the band the planner's, or what these outlets suggest? Remembered
     // with the plan, so the next file gets its own suggestion.

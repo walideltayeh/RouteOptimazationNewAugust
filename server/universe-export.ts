@@ -31,7 +31,7 @@ export function editedFileName(base: string, version: number): string {
 export interface UniverseOutlet {
   name: string; code?: string | null; address?: string | null; latitude: number; longitude: number;
   visitFrequency: number; timePerVisit?: number | null; channel?: string | null; value?: number | null;
-  territory?: string | null; geoStatus?: string | null; repId?: string | null;
+  territory?: string | null; heldOutReason?: string | null; geoStatus?: string | null; repId?: string | null;
 }
 
 export function buildUniverseWorkbook(inp: {
@@ -50,9 +50,9 @@ export function buildUniverseWorkbook(inp: {
   let active = 0, excluded = 0, held = 0;
   const rows = inp.outlets.map(o => {
     const rep = o.repId ? repById.get(o.repId) : undefined;
-    const status = o.territory === "Excluded" ? "Excluded"
+    const status = o.territory === "Excluded" ? (o.heldOutReason === "budget" ? "Outside the budget" : "Excluded")
       : (o.geoStatus === "offset" || o.territory === "Needs Review") ? "Held for review" : "Active";
-    if (status === "Active") active++; else if (status === "Excluded") excluded++; else held++;
+    if (status === "Active") active++; else if (o.territory === "Excluded") excluded++; else held++;
     return [o.code ?? "", o.name, o.address ?? "", o.latitude, o.longitude, o.visitFrequency, o.channel ?? "", o.timePerVisit ?? "",
       ...(hasValue ? [o.value ?? ""] : []), rep?.name ?? "", rep?.code ?? "", rep ? (rep.territory || "") : "", status];
   });

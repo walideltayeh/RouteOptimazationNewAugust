@@ -17,6 +17,7 @@ export const outlets = pgTable("outlets", {
   value: real("value"), // commercial weight (VC / volume class / sales) when the source file provides one
   geoStatus: text("geo_status"), // 'offset' = geographically far outside the dataset's core coverage area; null = normal
   territory: text("territory"),
+  heldOutReason: text("held_out_reason"), // why an 'Excluded' outlet is out of the plan: 'budget' = outside the areas the budgeted team covers; null = removed by the planner (a duplicate, an outlier)
   repId: varchar("rep_id"),
   cluster: integer("cluster"),
   createdAt: timestamp("created_at").defaultNow(),
