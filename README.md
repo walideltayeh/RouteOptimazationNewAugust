@@ -107,12 +107,15 @@ instead works out where they earn the most (`server/coverage.ts`):
   instead; where there is no grid, town populations are used; where there is
   neither, selling time alone.
 - *The budget.* Reps are whole people, each based in a town. They are placed
-  one at a time: for every town, the best connected block of areas one more
-  rep there could work is weighed, and the rep goes where that returns the
-  most. A town therefore ends with a whole number of reps and about that much
-  work, its covered part is one piece growing outward from its best district,
-  and a place where a rep would spend less than half the usual share of the
-  day selling (a shop or two a long drive out) is left for a bigger budget.
+  one at a time: for every town, the best compact block of neighbouring areas
+  one more rep there could work is weighed, and the rep goes where that
+  returns the most. A town therefore ends with a whole number of reps and
+  about that much work, its covered part is one piece growing outward from
+  its best district, and a place where a rep would spend less than half the
+  usual share of the day selling (a shop or two a long drive out) is left
+  for a bigger budget. Whole reps on compact ground is what lets the route
+  engine cut territories that do not cross: on a 3,250-outlet test market
+  needing 15 reps, plans for 1 to 8 reps grade A.
 
 The panel shows where the reps are based (*5 in Beirut, 1 in Sidon...*), the
 outlets and people covered against the whole universe, a map, and every town

@@ -480,21 +480,25 @@ export function planCoverage(inp: CoverageInput): CoveragePlan {
       const started = workedFrom.some((b, m) => b === k && draft[m].own >= 0);
       let best: { k: number; ids: number[]; worth: number; used: number } | null = null;
       // Start from each of the best few areas - next to what the town's reps already cover, if
-      // they cover any - and grow: the best area that joins, as long as it is at least half as
-      // good as where the rep started.
+      // they cover any - and grow round it: the nearest area that joins, as long as it is at
+      // least half as good as where the rep started. Nearest, not best: a rep's month is then a
+      // compact block the route engine can cut clean territories from, not a string of the best
+      // districts across town.
       for (const seed of byRate.filter(i => !started || joins(i, k, [])).slice(0, 4)) {
         const ids = [seed], inIt = new Set(ids);
         let used = can.get(seed)!.cost, visits = visitsOf(draft[seed]), worth = draft[seed].worth;
         if (used > repMinutes + 1e-6 || visits > repVisits + 1e-6) continue;
+        const sx = draft[seed].cx, sy = draft[seed].cy;
         for (;;) {
-          let next = -1;
+          let next = -1, nearest = Infinity;
           for (const i of byRate) {
             if (inIt.has(i)) continue;
             const c = can.get(i)!;
             if (c.rate < 0.5 * can.get(seed)!.rate) break;
             if (used + c.cost > repMinutes + 1e-6 || visits + visitsOf(draft[i]) > repVisits + 1e-6) continue;
             if (!joins(i, k, ids)) continue;
-            next = i; break;
+            const d = Math.hypot(draft[i].cx - sx, draft[i].cy - sy);
+            if (d < nearest - 1e-9) { nearest = d; next = i; }
           }
           if (next < 0) break;
           ids.push(next); inIt.add(next); used += can.get(next)!.cost; visits += visitsOf(draft[next]); worth += draft[next].worth;
