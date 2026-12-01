@@ -59,7 +59,7 @@
     "cookie-parser": "^1.4.7",
     "date-fns": "^3.6.0",
     "dotenv": "^17.4.2",
-    "drizzle-orm": "^0.39.1",
+    "drizzle-orm": "^0.45.4",
     "drizzle-zod": "^0.7.0",
     "embla-carousel-react": "^8.6.0",
     "express": "^4.21.2",
@@ -107,7 +107,7 @@
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.1",
     "@types/ws": "^8.5.13",
-    "@vitejs/plugin-react": "^4.3.2",
+    "@vitejs/plugin-react": "^4.7.0",
     "autoprefixer": "^10.4.20",
     "drizzle-kit": "^0.30.4",
     "esbuild": "^0.25.0",
@@ -115,8 +115,8 @@
     "tailwindcss": "^3.4.17",
     "tsx": "^4.19.1",
     "typescript": "5.6.3",
-    "vite": "^5.4.19",
-    "vitest": "^3.2.7"
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
   },
   "optionalDependencies": {
     "bufferutil": "^4.0.8"
