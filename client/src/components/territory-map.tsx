@@ -6,7 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { MapPin, Users, Navigation, Trash2, RefreshCw, Download, X, LassoSelect, Layers } from 'lucide-react';
+import { MapPin, Users, Navigation, Trash2, RefreshCw, Download, X, LassoSelect, Layers, Undo2 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useTheme } from '@/lib/theme';
 import SaveUniverseButton from '@/components/save-universe-button';
@@ -161,7 +161,8 @@ function TerritoryMapView({ className }: TerritoryMapProps) {
       queryClient.invalidateQueries({ queryKey: ['/api/health'] });
       queryClient.invalidateQueries({ queryKey: ['/api/schedules'] });
       queryClient.invalidateQueries({ queryKey: ['/api/outlets/duplicates'] });
-      toast({ title: `${r.deleted} outlet${r.deleted === 1 ? '' : 's'} deleted`, description: `${r.before.toLocaleString()} before, ${r.after.toLocaleString()} now.` });
+      queryClient.invalidateQueries({ queryKey: ['/api/edits/undo'] });
+      toast({ title: `${r.deleted} outlet${r.deleted === 1 ? '' : 's'} deleted`, description: `${r.before.toLocaleString()} before, ${r.after.toLocaleString()} now. Undo puts them back.` });
     },
     onError: (e: Error) => toast({ title: "Delete failed", description: e.message, variant: "destructive" }),
   });
@@ -213,6 +214,7 @@ function TerritoryMapView({ className }: TerritoryMapProps) {
       queryClient.invalidateQueries({ queryKey: ['/api/outlets'] });
       queryClient.invalidateQueries({ queryKey: ['/api/schedules'] });
       queryClient.invalidateQueries({ queryKey: ['/api/reps'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/edits/undo'] });
       const n = (r.repsReworked || []).length;
       toast({ title: `${r.movedOutlets} outlet${r.movedOutlets === 1 ? '' : 's'} moved to ${r.toRep.name}`, description: `${n} territor${n === 1 ? 'y' : 'ies'} updated. ${daysKeptLine(r.repsReworked || [])}` });
     },
@@ -231,10 +233,56 @@ function TerritoryMapView({ className }: TerritoryMapProps) {
       setDeleteSummary(prev => prev ? { ...prev, repsReworked: swap(prev.repsReworked) } : prev);
       setReworkSummary(prev => prev ? { ...prev, repsReworked: swap(prev.repsReworked) } : prev);
       queryClient.invalidateQueries({ queryKey: ['/api/schedules'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/edits/undo'] });
       toast({ title: `Days re-cut for ${r.repsReworked.length} rep${r.repsReworked.length === 1 ? '' : 's'}` });
     },
     onError: (e: Error) => toast({ title: "Re-cut failed", description: e.message, variant: "destructive" }),
   });
+
+  // Undo: the server keeps the last ten edits made here - deletes, moves,
+  // re-cut days - with what it takes to put the plan back as it was before
+  // each. One click, or Ctrl+Z, takes back the latest.
+  const { data: undoable } = useQuery<{ max: number; steps: { id: string; at: string; kind: string; label: string }[] }>({ queryKey: ['/api/edits/undo'] });
+  const undoSteps = undoable?.steps ?? [];
+  const undoMutation = useMutation({
+    mutationFn: async () => {
+      const res = await apiRequest("POST", "/api/edits/undo", {});
+      return res.json() as Promise<{ undone: { label: string; restoredOutlets: number; reps: number }; remaining: number; next: string | null; outlets: number }>;
+    },
+    onSuccess: (r) => {
+      // The summaries describe edits that may no longer stand.
+      setDeleteSummary(null); setReworkSummary(null);
+      setSelectedIds(new Set()); setShowLassoDeleteConfirm(false);
+      for (const key of ['/api/outlets', '/api/schedules', '/api/reps', '/api/health', '/api/outlets/duplicates', '/api/universe', '/api/edits/undo',
+        '/api/plan/scorecard', '/api/plan/calendar', '/api/dashboard/metrics', '/api/rtm/blueprint', '/api/rtm/coverage', '/api/role-schedules']) {
+        queryClient.invalidateQueries({ queryKey: [key] });
+      }
+      toast({
+        title: `Undone: ${r.undone.label}`,
+        description: `${r.outlets.toLocaleString()} outlets now; the routes are as they were before it. ${r.remaining > 0 ? `${r.remaining} more edit${r.remaining === 1 ? '' : 's'} can be undone.` : 'Nothing more to undo.'}`,
+      });
+    },
+    onError: (e: Error) => {
+      queryClient.invalidateQueries({ queryKey: ['/api/edits/undo'] });
+      toast({ title: "Could not undo", description: e.message, variant: "destructive" });
+    },
+  });
+  const editing = deleteManyMutation.isPending || reassignSelectionMutation.isPending || recutDaysMutation.isPending || undoMutation.isPending;
+  const canUndo = undoSteps.length > 0 && !editing;
+  const undoRef = useRef<() => void>(() => {});
+  undoRef.current = () => { if (canUndo) undoMutation.mutate(); };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== 'z' || e.defaultPrevented) return;
+      // Typing in a field has its own undo.
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      e.preventDefault();
+      undoRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   // A fresh optimization on the outlets that remain, with the settings the
   // last plan used - the same as starting a new optimization from the
@@ -915,6 +963,21 @@ function TerritoryMapView({ className }: TerritoryMapProps) {
                 <LassoSelect className="h-4 w-4" />
                 {lassoActive ? 'Lasso on — draw to select' : 'Lasso select'}
               </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9"
+                disabled={!canUndo}
+                onClick={() => undoMutation.mutate()}
+                title={undoSteps.length > 0
+                  ? `Undo: ${undoSteps[0].label} (Ctrl+Z). ${undoSteps.length} of the last ${undoable?.max ?? 10} edits can be undone:\n${undoSteps.map((st, i) => `${i + 1}. ${st.label}`).join('\n')}`
+                  : `Nothing to undo. The last ${undoable?.max ?? 10} lasso edits - deletes, moves, re-cut days - can be undone here.`}
+                data-testid="button-undo"
+              >
+                <Undo2 className="h-4 w-4" />
+                {undoMutation.isPending ? 'Undoing…' : 'Undo'}
+                {undoSteps.length > 0 && <span className="rounded-full bg-muted px-1.5 text-[11px] font-semibold tabular-nums text-muted-foreground" data-testid="text-undo-count">{undoSteps.length}</span>}
+              </Button>
             </div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[13px] text-muted-foreground">
               <span className="inline-flex items-center gap-1.5"><MapPin className="h-4 w-4" /><span className="font-medium tabular-nums text-foreground">{outlets.length.toLocaleString()}</span> outlets</span>
@@ -1031,6 +1094,11 @@ function TerritoryMapView({ className }: TerritoryMapProps) {
               {isOptimizing ? 'Rebuilding…' : "Rebuild every rep's routes"}
             </Button>
             <SaveUniverseButton showName variant="brand" className="h-9" />
+            {undoSteps.length > 0 && (
+              <Button size="sm" variant="outline" disabled={!canUndo} onClick={() => undoMutation.mutate()} title={`Undo: ${undoSteps[0].label}`} data-testid="button-undo-move">
+                <Undo2 className="h-4 w-4" /> Undo
+              </Button>
+            )}
             <Button size="sm" variant="ghost" onClick={() => setReworkSummary(null)}>Dismiss</Button>
           </div>
         </div>
@@ -1058,6 +1126,11 @@ function TerritoryMapView({ className }: TerritoryMapProps) {
               </span>
             )}
             <SaveUniverseButton showName variant="brand" className="h-9" />
+            {undoSteps.length > 0 && (
+              <Button size="sm" variant="outline" disabled={!canUndo} onClick={() => undoMutation.mutate()} title={`Undo: ${undoSteps[0].label}`} data-testid="button-undo-delete">
+                <Undo2 className="h-4 w-4" /> Undo
+              </Button>
+            )}
             <Button size="sm" variant="ghost" onClick={() => setDeleteSummary(null)}>Dismiss</Button>
           </div>
         </div>

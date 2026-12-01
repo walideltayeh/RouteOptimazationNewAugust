@@ -101,6 +101,11 @@ export interface IStorage {
   clearRoleSchedules(): Promise<void>;
 
   
+  // Rows put back exactly as they were, ids included: undoing an edit.
+  putOutlets(rows: Outlet[]): Promise<void>;
+  putSchedules(rows: Schedule[]): Promise<void>;
+  putRoleSchedules(rows: RoleSchedule[]): Promise<void>;
+
   // Clear all data
   clearAll(): Promise<void>;
   /** Persist any unsaved change now. */
@@ -266,6 +271,10 @@ export class MemStorage implements IStorage {
     }
     return results;
   }
+
+  async putOutlets(rows: Outlet[]): Promise<void> { for (const o of rows) this.outlets.set(o.id, o); }
+  async putSchedules(rows: Schedule[]): Promise<void> { for (const s of rows) this.schedules.set(s.id, s); }
+  async putRoleSchedules(rows: RoleSchedule[]): Promise<void> { for (const s of rows) this.roleSchedules.set(s.id, s); }
 
   async deleteOutlet(id: string): Promise<boolean> {
     const existed = this.outlets.has(id);

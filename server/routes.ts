@@ -40,10 +40,11 @@ async function rememberBudget(coverage: { reps: number; covered: number; left: n
 // counted with the upload facts so the "Save edited universe" button can say
 // what is unsaved.
 async function noteUniverseEdit(count: number) {
-  if (!(count > 0)) return;
+  if (!count) return;
   try {
     const meta = JSON.parse((await loadBlob(UPLOAD_META_KEY)) || "null") ?? { fileName: null };
-    meta.editsSinceSave = (meta.editsSinceSave ?? 0) + count;
+    // An edit that is undone is taken back off the count.
+    meta.editsSinceSave = Math.max(0, (meta.editsSinceSave ?? 0) + count);
     await saveBlob(UPLOAD_META_KEY, JSON.stringify(meta));
   } catch (err) {
     console.error("[universe] could not count the edit:", (err as Error).message);
@@ -61,8 +62,10 @@ import {
   type InsertRoleSchedule,
   type Rep, 
   type Outlet,
-  type Schedule
+  type Schedule,
+  type RoleSchedule
 } from "@shared/schema";
+import { EditHistory, MAX_STEPS, type EditKind, type OutletBefore } from "./edit-history";
 import multer from "multer";
 import * as XLSX from "xlsx";
 import Papa from "papaparse";
@@ -4135,6 +4138,123 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // ---- Undo for edits on the Territory Map -------------------------------
+  // The last ten lasso edits (delete, move to another rep, re-cut a rep's
+  // days), each with what it takes to put the plan back as it was: see
+  // edit-history.ts. An edit calls beginEdit before it changes anything and
+  // commitEdit once the reps it touched are re-planned.
+  const editHistory = new EditHistory<Outlet, Schedule, RoleSchedule>({ load: loadBlob, save: saveBlob, remove: deleteBlob });
+  const uploadMeta = async () => JSON.parse((await loadBlob(UPLOAD_META_KEY)) || "null") as { uploadedAt?: string; editVersion?: number } | null;
+  /** The file and the plan in force: a new upload or a rebuilt plan (new reps) changes it. */
+  async function planStamp() {
+    const reps = (await storage.getReps()).map(r => r.id).sort().join(',');
+    return createHash('sha1').update(`${(await uploadMeta())?.uploadedAt ?? ''}|${reps}`).digest('hex').slice(0, 16);
+  }
+  /** What these reps look like now: their outlets and which outlets each of their days holds (not in what order). */
+  async function repsFingerprint(repIds: string[]) {
+    const set = new Set(repIds);
+    const all = await storage.getOutlets();
+    const h = createHash('sha1').update(`n${all.length}`);
+    for (const o of all.filter(o => o.repId && set.has(o.repId)).sort((a, b) => (a.id < b.id ? -1 : 1))) h.update(`|${o.id}:${o.repId}:${o.territory ?? ''}`);
+    const days = (await storage.getSchedules()).filter(sc => set.has(sc.repId))
+      .map(sc => `${sc.repId}:${sc.week}:${sc.dayOfWeek}:${[...((sc.outletIds as string[]) || [])].sort().join(',')}`).sort();
+    for (const d of days) h.update(`#${d}`);
+    return h.digest('hex').slice(0, 16);
+  }
+  async function beginEdit(kind: EditKind, repIds: string[], outletIds: string[]) {
+    const reps = Array.from(new Set(repIds)), repSet = new Set(reps), idSet = new Set(outletIds);
+    const all = await storage.getOutlets();
+    const pockets: Record<string, string[]> = {};
+    for (const id of reps) { const p = pocketCellsByRep.get(id); if (p) pockets[id] = Array.from(p); }
+    return {
+      kind, repIds: reps, stamp: await planStamp(),
+      // The outlets the edit names, in full, and everything the re-plan of the touched reps could change on the others.
+      named: all.filter(o => idSet.has(o.id)).map(o => ({ ...o })),
+      outlets: all.filter(o => idSet.has(o.id) || (o.repId && repSet.has(o.repId)))
+        .map((o): OutletBefore => ({ id: o.id, repId: o.repId ?? null, territory: o.territory ?? null, cluster: o.cluster ?? null, pinnedRoute: o.pinnedRoute ?? null })),
+      schedules: (await storage.getSchedules()).filter(sc => repSet.has(sc.repId)).map(sc => ({ ...sc })),
+      roleSchedules: (await storage.getRoleSchedules()).filter(rs => repSet.has(rs.repId)).map(rs => ({ ...rs })),
+      pockets,
+    };
+  }
+  async function commitEdit(draft: Awaited<ReturnType<typeof beginEdit>>, label: string, editCount: number) {
+    try {
+      const still = new Set((await storage.getOutlets()).map(o => o.id));
+      const deleted = draft.named.filter(o => !still.has(o.id));
+      await editHistory.push({
+        kind: draft.kind, label, stamp: draft.stamp, after: await repsFingerprint(draft.repIds),
+        deleted, outlets: draft.outlets.filter(o => still.has(o.id)), repIds: draft.repIds,
+        schedules: draft.schedules, roleSchedules: draft.roleSchedules, pockets: draft.pockets,
+        editCount, savedVersion: (await uploadMeta())?.editVersion ?? 0,
+      });
+    } catch (err) {
+      // An edit that cannot be recorded cannot be undone; the steps before it would no longer fit either.
+      console.error("[undo] could not record the edit:", (err as Error).message);
+      await editHistory.clear().catch(() => {});
+    }
+  }
+  /** The steps that can still be undone, newest first: none if the plan is no longer the one they were taken on. */
+  async function undoableSteps() {
+    const list = await editHistory.list();
+    const top = list[list.length - 1];
+    if (!top) return [];
+    const full = await editHistory.top();
+    if (!full || top.stamp !== await planStamp() || top.after !== await repsFingerprint(full.repIds)) {
+      const dropped = await editHistory.clear();
+      console.log(`[undo] ${dropped} step(s) dropped: the plan is no longer the one they were taken on`);
+      return [];
+    }
+    return [...list].reverse();
+  }
+  app.get("/api/edits/undo", async (_req, res) => {
+    try {
+      const steps = await undoableSteps();
+      res.json({ max: MAX_STEPS, steps: steps.map(st => ({ id: st.id, at: st.at, kind: st.kind, label: st.label })) });
+    } catch (error) {
+      console.error("Undo list error:", error);
+      res.status(500).json({ message: "Failed to read the edits" });
+    }
+  });
+  app.post("/api/edits/undo", async (_req, res) => {
+    try {
+      if (jobs.active()) return res.status(409).json({ message: "A plan is being built. Undo when it has finished." });
+      const had = (await editHistory.list()).length;
+      const steps = await undoableSteps();
+      const step = steps.length > 0 ? await editHistory.top() : null;
+      if (!step) {
+        return had > 0
+          ? res.status(409).json({ message: "The plan has changed since those edits - it was rebuilt, or the same reps were changed another way - so they can no longer be undone." })
+          : res.status(404).json({ message: "Nothing to undo." });
+      }
+      // Outlets first: the ones deleted come back as they were, the others get back the rep and
+      // zone they had. Then the touched reps' routes, exactly as they were before the edit.
+      await storage.putOutlets(step.deleted);
+      const here = new Set((await storage.getOutlets()).map(o => o.id));
+      for (const o of step.outlets) if (here.has(o.id)) await storage.updateOutlet(o.id, { repId: o.repId, territory: o.territory, cluster: o.cluster, pinnedRoute: o.pinnedRoute });
+      for (const repId of step.repIds) {
+        await storage.deleteSchedulesByRepId(repId);
+        await storage.deleteRoleSchedulesByRepId(repId);
+        if (step.pockets[repId]) pocketCellsByRep.set(repId, new Set(step.pockets[repId])); else pocketCellsByRep.delete(repId);
+      }
+      await storage.putSchedules(step.schedules);
+      await storage.putRoleSchedules(step.roleSchedules);
+      // Saved since the edit? Then the file holds the edit, and undoing it is a change of its own.
+      if (step.editCount > 0) await noteUniverseEdit(((await uploadMeta())?.editVersion ?? 0) === step.savedVersion ? -step.editCount : step.editCount);
+      await editHistory.pop();
+      await storage.flush();
+      const left = await editHistory.list();
+      console.log(`[undo] ${step.label}: undone (${step.deleted.length} outlet(s) restored, ${step.repIds.length} rep(s) back as they were); ${left.length} step(s) left`);
+      res.json({
+        undone: { id: step.id, kind: step.kind, label: step.label, restoredOutlets: step.deleted.length, reps: step.repIds.length },
+        remaining: left.length, next: left.length > 0 ? left[left.length - 1].label : null,
+        outlets: (await storage.getOutlets()).length,
+      });
+    } catch (error) {
+      console.error("Undo error:", error);
+      res.status(500).json({ message: "Failed to undo the edit" });
+    }
+  });
+
   // Delete several outlets at once - the lasso on the Territory Map - and say
   // what that did to the count, so the user sees "had 1,938, now 1,901"
   // before deciding to re-plan.
@@ -4145,6 +4265,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     const hadPlan = (await storage.getSchedules()).length > 0;
     const affected = hadPlan ? await repsAffectedByOutlets(ids) : [];
     const baselines = affected.length > 0 ? await monthBaselines(affected) : undefined;
+    const draft = await beginEdit('delete', affected, ids);
     let deleted = 0;
     for (const id of ids) if (await storage.deleteOutlet(id)) deleted++;
     const after = (await storage.getOutlets()).length;
@@ -4157,6 +4278,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       try { repsReworked = await regenerateSchedulesForReps(affected, req.body?.plan === 'recut' ? 'recut' : 'keep', baselines); }
       catch (err) { console.error("[outlets] re-plan after delete failed:", err); }
     }
+    if (deleted > 0) await commitEdit(draft, `Deleted ${deleted.toLocaleString('en-US')} outlet${deleted === 1 ? '' : 's'}`, deleted);
     await storage.flush();
     res.json({ before, deleted, after, repsReworked });
   });
@@ -7877,6 +7999,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const affectedBefore = await repsAffectedByOutlets(outletIds);
       const baselines = await monthBaselines([...affectedBefore, toRepId]);
+      const draft = await beginEdit('move', [...affectedBefore, toRepId], outletIds.filter(x => typeof x === 'string'));
 
       let moved = 0;
       for (const id of outletIds) {
@@ -7892,6 +8015,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // `plan: "recut"` cuts the affected reps' months from scratch; by
       // default every outlet that can keep its day keeps it.
       const summary = await regenerateSchedulesForReps(affectedRepIds, (req.body as { plan?: string }).plan === 'recut' ? 'recut' : 'keep', baselines);
+      await commitEdit(draft, `Moved ${moved.toLocaleString('en-US')} outlet${moved === 1 ? '' : 's'} to ${targetRep.name}`, moved);
+      await storage.flush();
 
       const warnings: string[] = [];
       for (const s of summary) {
@@ -7990,7 +8115,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const repIds: string[] = Array.isArray(req.body?.repIds) ? req.body.repIds.filter((x: unknown) => typeof x === 'string') : [];
       if (repIds.length === 0) return res.status(400).json({ message: "repIds must be a non-empty array" });
+      const draft = await beginEdit('recut', repIds, []);
       const repsReworked = await regenerateSchedulesForReps(repIds, 'recut');
+      if (repsReworked.length > 0) await commitEdit(draft, `Re-cut the days of ${repsReworked.length === 1 ? repsReworked[0].name : `${repsReworked.length} reps`}`, 0);
       await storage.flush();
       res.json({ repsReworked });
     } catch (error) {
