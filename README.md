@@ -86,6 +86,18 @@ neighbouring day could hand an outlet over without a long drive (a village
 that was most of a day, deleted) is reported, with a button to re-cut that
 rep's days; *Optimize from scratch* is still there for a full re-plan.
 
+**Undo.** The last ten edits made on the Territory Map can be taken back,
+newest first: outlets deleted with the lasso, outlets moved to another rep,
+a rep's days cut again. *Undo* sits beside *Lasso select* with the number of
+edits it can still take back (its tooltip lists them), and Ctrl+Z does the
+same. An undo puts back exactly what was there: the deleted outlets, each
+outlet's rep and zone, and the touched reps' routes day by day in their
+driving order - nothing is re-planned. The steps are kept with the plan, so
+they survive a restart, and they belong to the plan they were made on: once
+the plan is rebuilt, a new file is uploaded, or the same reps are changed
+another way (a duplicate held out, say), the steps are dropped instead of
+being restored over something they no longer fit.
+
 **Coverage on a budget.** When the budget holds fewer reps than the market
 needs, stretching them over everything gives days nobody can work. The app
 instead works out where they earn the most (`server/coverage.ts`):
@@ -156,6 +168,7 @@ and uploading an edited file carries on from its version.
 | `GET /api/outlets/duplicates` | Outlets within 10 m of each other, grouped and rated likely / possible / same location, with which one to keep |
 | `POST /api/outlets/hold-out` | `{ outletIds }`: hold outlets out of the plan without deleting them (duplicates, before the first build); `POST /api/outlets/restore` puts them back, and with `{ scope: "budget" }` brings back the outlets a budget left out |
 | `POST /api/reps/recut-days` | `{ repIds }`: cut these reps' days again from scratch on the plan's settings |
+| `GET /api/edits/undo`, `POST /api/edits/undo` | The edits on the Territory Map that can still be undone (up to ten, newest first), and undo the newest: `409` if the plan has changed since, `404` if there is nothing to undo |
 | `POST /api/outlets/delete-many`, `POST /api/reps/reassign-outlets` | The lasso's delete and move. Each re-plans the reps it touches keeping their days and returns, per rep, `plan` (`kept` or `recut`), `keptOnDay`, `changedDay` and `placed`; `plan: "recut"` in the body cuts their months from scratch instead |
 
 ## How the engine plans
@@ -317,7 +330,8 @@ script, and the map library (the larger part of the app) only when a map
 is opened.
 
 The tests cover the cycle math (`server/cycle.ts`), the day balancer, the
-coverage planner, the accounts store, background jobs, the blob store, and
-the app end to end: first-run setup, roles, upload, a background
-optimization, a plan on a budget, exports, and a pinned route move. GitHub Actions runs typecheck, tests and build on every
+coverage planner, the edit history, the accounts store, background jobs,
+the blob store, and the app end to end: first-run setup, roles, upload, a
+background optimization, a plan on a budget, lasso edits and their undo,
+exports, and a pinned route move. GitHub Actions runs typecheck, tests and build on every
 push to `main` and every pull request (`.github/workflows/ci.yml`).

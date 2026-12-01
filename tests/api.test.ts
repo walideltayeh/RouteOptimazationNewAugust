@@ -498,3 +498,118 @@ describe("coverage on a budget: what everything takes, and where a smaller team 
     expect((await call("viewer", "GET", "/api/outlets")).data.every((o: any) => o.territory !== "Excluded" && !o.heldOutReason)).toBe(true);
   }, 240_000);
 });
+
+describe("undo on the Territory Map: the last ten lasso edits", () => {
+  const build = async (body: unknown) => {
+    const started = await call("planner", "POST", "/api/rtm/autopilot", body);
+    expect(started.status).toBe(202);
+    let job: any;
+    for (let i = 0; i < 900; i++) {
+      job = (await call("planner", "GET", `/api/jobs/${started.data.jobId}`)).data;
+      if (job.status === "done" || job.status === "failed") break;
+      await new Promise(r => setTimeout(r, 200));
+    }
+    expect(job.status, job.error).toBe("done");
+  };
+  // Everything an undo has to put back: each outlet's rep and zone, and each rep-day's outlets in driving order.
+  const picture = async () => {
+    const outlets = ((await call("planner", "GET", "/api/outlets")).data as any[]).map(o => `${o.id}|${o.repId}|${o.territory}|${o.cluster}|${o.pinnedRoute}`).sort();
+    const days = ((await call("planner", "GET", "/api/schedules")).data as any[])
+      .map(c => `${c.id}|${c.repId}|${c.week}|${c.dayOfWeek}|${c.outletIds.join(",")}|${(c.routeOrder ?? []).join(",")}|${c.totalDistance}`).sort();
+    return JSON.stringify({ outlets, days });
+  };
+  const steps = async (who = "planner") => (await call(who, "GET", "/api/edits/undo")).data.steps as { label: string; kind: string }[];
+
+  it("takes back deletes, moves and re-cut days, newest first, exactly", async () => {
+    const lines = ["Outlet Code,Outlet Name,Latitude,Longitude,VF"];
+    let seed = 5; const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
+    for (let i = 0; i < 180; i++) { const c = i % 3; lines.push(`U${i},Shop ${i},${(33.50 + c * 0.03 + (rnd() - 0.5) * 0.012).toFixed(6)},${(36.28 + c * 0.03 + (rnd() - 0.5) * 0.012).toFixed(6)},2`); }
+    const form = new FormData();
+    form.append("file", new Blob([lines.join("\n")], { type: "text/csv" }), "undo.csv");
+    expect((await call("planner", "POST", "/api/upload", undefined, form)).status).toBe(200);
+    await build({ overrides: { reps: 3, minVisitsPerDay: 4, maxVisitsPerDay: 8 } });
+    const reps = (await call("planner", "GET", "/api/reps")).data as any[];
+    expect(reps).toHaveLength(3);
+    const outlets = (await call("planner", "GET", "/api/outlets")).data as any[];
+    expect(await steps()).toEqual([]);
+    expect((await call("planner", "POST", "/api/edits/undo", {})).status).toBe(404);
+    const start = await picture();
+
+    // Three edits: a delete, a move to another rep, a re-cut of that rep's days.
+    const gone = outlets.filter(o => o.repId === reps[0].id).slice(0, 4).map(o => o.id);
+    expect((await call("planner", "POST", "/api/outlets/delete-many", { outletIds: gone })).data.deleted).toBe(4);
+    const afterDelete = await picture();
+    const moving = outlets.filter(o => o.repId === reps[1].id).slice(0, 5).map(o => o.id);
+    expect((await call("planner", "POST", "/api/reps/reassign-outlets", { outletIds: moving, toRepId: reps[2].id })).status).toBe(200);
+    const afterMove = await picture();
+    expect((await call("planner", "POST", "/api/reps/recut-days", { repIds: [reps[2].id] })).status).toBe(200);
+    expect(await picture()).not.toBe(afterMove);
+    expect((await call("viewer", "GET", "/api/universe")).data.editsSinceSave).toBe(9);
+
+    // A viewer sees what could be undone but cannot undo it.
+    const listed = await steps("viewer");
+    expect(listed.map(s => s.kind)).toEqual(["recut", "move", "delete"]);
+    expect(listed.map(s => s.label)).toEqual([`Re-cut the days of ${reps[2].name}`, `Moved 5 outlets to ${reps[2].name}`, "Deleted 4 outlets"]);
+    expect((await call("viewer", "POST", "/api/edits/undo", {})).status).toBe(403);
+
+    // Newest first, and each time the plan is exactly what it was before that edit.
+    const u1 = await call("planner", "POST", "/api/edits/undo", {});
+    expect(u1.status).toBe(200);
+    expect(u1.data).toMatchObject({ undone: { kind: "recut" }, remaining: 2, next: `Moved 5 outlets to ${reps[2].name}`, outlets: 176 });
+    expect(await picture()).toBe(afterMove);
+    const u2 = await call("planner", "POST", "/api/edits/undo", {});
+    expect(u2.data).toMatchObject({ undone: { kind: "move", label: `Moved 5 outlets to ${reps[2].name}` }, remaining: 1, outlets: 176 });
+    expect(await picture()).toBe(afterDelete);
+    expect((await call("viewer", "GET", "/api/universe")).data.editsSinceSave).toBe(4);
+    const u3 = await call("planner", "POST", "/api/edits/undo", {});
+    expect(u3.data).toMatchObject({ undone: { kind: "delete", restoredOutlets: 4 }, remaining: 0, next: null, outlets: 180 });
+    expect(await picture()).toBe(start);
+    expect((await call("viewer", "GET", "/api/universe")).data.editsSinceSave).toBe(0);
+    expect((await call("planner", "POST", "/api/edits/undo", {})).status).toBe(404);
+    // The plan still scores: nothing was left half-restored.
+    expect((await call("viewer", "GET", "/api/plan/scorecard")).data.kpis.planned).toBe(180);
+  }, 240_000);
+
+  it("keeps ten steps, counts an undo after a save as an edit, and drops the steps when the plan is rebuilt", async () => {
+    const outlets = (await call("planner", "GET", "/api/outlets")).data as any[];
+    const start = await picture();
+    // Twelve single deletes: the first two can no longer be undone.
+    for (let i = 0; i < 12; i++) expect((await call("planner", "POST", "/api/outlets/delete-many", { outletIds: [outlets[i].id] })).data.deleted).toBe(1);
+    expect(await steps()).toHaveLength(10);
+    for (let i = 0; i < 10; i++) expect((await call("planner", "POST", "/api/edits/undo", {})).status).toBe(200);
+    expect((await call("planner", "GET", "/api/outlets")).data).toHaveLength(178);
+    expect((await call("planner", "POST", "/api/edits/undo", {})).status).toBe(404);
+    expect((await call("viewer", "GET", "/api/universe")).data.editsSinceSave).toBe(2);
+    expect(await picture()).not.toBe(start);
+
+    // Saved with an edit in it: undoing that edit afterwards makes the plan differ from the saved file again.
+    const one = (await call("planner", "GET", "/api/outlets")).data[0].id;
+    await call("planner", "POST", "/api/outlets/delete-many", { outletIds: [one] });
+    expect((await fetch(base + "/api/universe/save", { method: "POST", headers: { cookie: jars.get("planner")! } })).status).toBe(200);
+    expect((await call("viewer", "GET", "/api/universe")).data.editsSinceSave).toBe(0);
+    expect((await call("planner", "POST", "/api/edits/undo", {})).status).toBe(200);
+    expect((await call("viewer", "GET", "/api/universe")).data.editsSinceSave).toBe(1);
+
+    // An edit made on one plan cannot be undone on another: after a rebuild the steps are gone.
+    const two = (await call("planner", "GET", "/api/outlets")).data[0].id;
+    await call("planner", "POST", "/api/outlets/delete-many", { outletIds: [two] });
+    expect(await steps()).toHaveLength(1);
+    await build({ overrides: { reps: 3, minVisitsPerDay: 4, maxVisitsPerDay: 8 } });
+    expect(await steps()).toEqual([]);
+    expect((await call("planner", "POST", "/api/edits/undo", {})).status).toBe(404);
+    expect((await call("planner", "GET", "/api/outlets")).data).toHaveLength(177);
+
+    // And one changed another way since - a duplicate held out of the same rep - is refused, not restored over it.
+    const now = (await call("planner", "GET", "/api/outlets")).data as any[];
+    const rep = now.find(o => o.repId).repId;
+    const mine = now.filter(o => o.repId === rep);
+    await call("planner", "POST", "/api/outlets/delete-many", { outletIds: [mine[0].id] });
+    expect(await steps()).toHaveLength(1);
+    expect((await call("planner", "POST", "/api/outlets/hold-out", { outletIds: [mine[1].id] })).data.heldOut).toBe(1);
+    const refused = await call("planner", "POST", "/api/edits/undo", {});
+    expect(refused.status).toBe(409);
+    expect(refused.data.message).toMatch(/can no longer be undone/);
+    expect(await steps()).toEqual([]);
+    expect((await call("planner", "GET", "/api/outlets")).data).toHaveLength(176);
+  }, 240_000);
+});
