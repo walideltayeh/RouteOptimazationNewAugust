@@ -4075,6 +4075,39 @@ export async function registerRoutes(app: Express): Promise<Server> {
     res.json({ restored, message: `${restored} outlet(s) restored; run Optimize to put them back in the plan.` });
   });
 
+  // Hold outlets out of the plan without deleting them: the duplicates found
+  // when a file is first read, removed before anything is planned. They stay
+  // out of every run until restored. If a plan is already there, the reps
+  // who lose an outlet are re-planned keeping their days.
+  app.post("/api/outlets/hold-out", async (req, res) => {
+    try {
+      const ids: string[] = Array.isArray(req.body?.outletIds) ? req.body.outletIds.filter((x: unknown) => typeof x === 'string') : [];
+      if (ids.length === 0) return res.status(400).json({ message: "outletIds must be a non-empty array" });
+      const idSet = new Set(ids);
+      const hadPlan = (await storage.getSchedules()).length > 0;
+      const affected = hadPlan ? await repsAffectedByOutlets(ids) : [];
+      const baselines = affected.length > 0 ? await monthBaselines(affected) : undefined;
+      let heldOut = 0;
+      for (const o of await storage.getOutlets()) {
+        if (!idSet.has(o.id) || o.territory === 'Excluded') continue;
+        await storage.updateOutlet(o.id, { territory: 'Excluded', cluster: null, repId: null });
+        heldOut++;
+      }
+      let repsReworked: Awaited<ReturnType<typeof regenerateSchedulesForReps>> = [];
+      if (heldOut > 0 && affected.length > 0) {
+        try { repsReworked = await regenerateSchedulesForReps(affected, 'keep', baselines); }
+        catch (err) { console.error("[outlets] re-plan after hold-out failed:", err); }
+      }
+      await storage.flush();
+      const all = await storage.getOutlets();
+      console.log(`[outlets] ${heldOut} held out of the plan (${ids.length} requested)`);
+      res.json({ heldOut, active: all.filter(o => o.territory !== 'Excluded').length, heldOutTotal: all.filter(o => o.territory === 'Excluded').length, repsReworked });
+    } catch (error) {
+      console.error("Hold-out error:", error);
+      res.status(500).json({ message: "Failed to hold the outlets out" });
+    }
+  });
+
   // Delete several outlets at once - the lasso on the Territory Map - and say
   // what that did to the count, so the user sees "had 1,938, now 1,901"
   // before deciding to re-plan.
