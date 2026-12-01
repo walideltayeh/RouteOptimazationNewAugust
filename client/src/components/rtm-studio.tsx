@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { useToast } from "@/hooks/use-toast";
 import { runJob, type JobProgress } from "@/lib/jobs";
+import DuplicateReview from "@/components/duplicate-review";
 import {
   CloudUpload, Check, CheckCircle2, AlertTriangle, XCircle, Sparkles, MapPinned, Download, RotateCcw,
   Users, Store, CalendarDays, Route, Clock, Layers, Scale, ChevronDown, ChevronUp, Loader2, Map as MapIcon,
@@ -225,7 +226,7 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
   } : null, [blueprint, edits]);
 
   const refreshAll = () => {
-    for (const key of ["/api/outlets", "/api/schedules", "/api/reps", "/api/dashboard/metrics", "/api/analysis", "/api/rtm/blueprint",
+    for (const key of ["/api/health", "/api/outlets", "/api/schedules", "/api/reps", "/api/dashboard/metrics", "/api/analysis", "/api/rtm/blueprint",
       "/api/plan/scorecard", "/api/plan/previous", "/api/plan/calendar", "/api/plan/kpis", "/api/scenarios", "/api/outlets/excluded", "/api/outlets/duplicates", "/api/role-hierarchies", "/api/role-schedules"]) {
       queryClient.invalidateQueries({ queryKey: [key] });
     }
@@ -367,6 +368,8 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
             <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Reading your outlets…</div>
           ) : (
             <div className="grid gap-5 lg:grid-cols-5" data-testid="rtm-blueprint">
+              {/* First, what the file holds twice: removed here, before anything is planned. */}
+              <DuplicateReview canEdit={canEdit} onChanged={refreshAll} />
               <div className="space-y-4 lg:col-span-2">
                 <div>
                   <p className="eyebrow">Your market</p>

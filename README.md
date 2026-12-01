@@ -35,6 +35,15 @@ The dashboard opens on **RTM Studio**.
    visit count, or by working time when calls differ), and team-size options
    with the visits and hours each gives. Anything can be changed; the team
    options recompute as you type.
+   **Duplicates first.** If the file holds outlets twice, the blueprint opens
+   with them: how many sit on the same location under the same name (or one
+   name in Arabic and one in English), and how many share a location under
+   different names, which may be one shop entered twice or two shops in one
+   building. *Remove N duplicates* takes the likely ones out before anything
+   is planned; *Review* lists every group to tick by hand. What is removed is
+   held out of the plan, not deleted, and *Restore them* puts it back. The
+   market, the team size and the visits band are worked out again on what is
+   left.
 2. **Build my RTM.** The whole engine runs as one background job and returns
    a graded plan (A-D) with its KPIs - coverage, visits and km a day, workday
    hours against the shift, route and territory overlap, rep balance, long
@@ -84,6 +93,8 @@ and uploading an edited file carries on from its version.
 | `GET /api/plan/route-sheet?repId=` | One rep's routes stop by stop, for the printed route sheets |
 | `GET /api/universe` | The working file, edits since the last save, and the next "Universe Edited" file name |
 | `POST /api/universe/save` | Save the edited universe as `<file> Universe Edited v.N.xlsx` (planners and admins) |
+| `GET /api/outlets/duplicates` | Outlets within 10 m of each other, grouped and rated likely / possible / same location, with which one to keep |
+| `POST /api/outlets/hold-out` | `{ outletIds }`: hold outlets out of the plan without deleting them (duplicates, before the first build); `POST /api/outlets/restore` puts them back |
 | `POST /api/reps/recut-days` | `{ repIds }`: cut these reps' days again from scratch on the plan's settings |
 | `POST /api/outlets/delete-many`, `POST /api/reps/reassign-outlets` | The lasso's delete and move. Each re-plans the reps it touches keeping their days and returns, per rep, `plan` (`kept` or `recut`), `keptOnDay`, `changedDay` and `placed`; `plan: "recut"` in the body cuts their months from scratch instead |
 
@@ -221,6 +232,17 @@ imported as the first account instead; afterwards those values are not
 consulted. Admins add further accounts on the Accounts page with a temporary
 password the person must replace at first sign-in. No credential is ever
 stored in this repository.
+
+## When the host says no
+
+The published site sits behind the hosting provider's front end. If that
+refuses a request before it reaches the app (a `403 Forbidden` page from
+Google's front end: a redeploy still switching over, a VPN or a network
+filter in between), the app never saw it. The client says so in words
+instead of showing the page, sends the start of an optimization again by
+itself (twice at most, and follows the job if the first try did get
+through), and a failed progress poll no longer ends a build that is still
+running on the server.
 
 ## Development
 

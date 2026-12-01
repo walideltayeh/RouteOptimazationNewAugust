@@ -118,6 +118,33 @@ describe("plan lifecycle", () => {
     const planted = clusters.find(c => (c.members || []).some((o: any) => o.code === "C9001" || o.name === "Outlet 3"));
     expect(planted, JSON.stringify(clusters).slice(0, 300)).toBeTruthy();
   });
+  it("duplicates can be taken out before anything is planned, and put back", async () => {
+    const scan = (await call("planner", "GET", "/api/outlets/duplicates")).data;
+    const planted = scan.clusters.find((c: any) => c.members.some((o: any) => o.code === "C9001"));
+    const extra: string[] = planted.suggestedRemoveIds;
+    expect(extra.length).toBeGreaterThanOrEqual(1);
+    expect((await call("planner", "GET", "/api/schedules")).data).toHaveLength(0); // nothing planned yet
+
+    expect((await call("viewer", "POST", "/api/outlets/hold-out", { outletIds: extra })).status).toBe(403);
+    expect((await call("planner", "POST", "/api/outlets/hold-out", { outletIds: [] })).status).toBe(400);
+    const held = await call("planner", "POST", "/api/outlets/hold-out", { outletIds: extra });
+    expect(held.status).toBe(200);
+    expect(held.data).toMatchObject({ heldOut: extra.length, active: 122 - extra.length, heldOutTotal: extra.length });
+    // Asked twice, nothing more is held out.
+    expect((await call("planner", "POST", "/api/outlets/hold-out", { outletIds: extra })).data.heldOut).toBe(0);
+
+    // They are out of the scan, out of the blueprint's count, and still on file.
+    const after = (await call("planner", "GET", "/api/outlets/duplicates")).data;
+    expect(after.clusters.some((c: any) => c.members.some((o: any) => extra.includes(o.id)))).toBe(false);
+    const bp = (await call("planner", "GET", "/api/rtm/blueprint")).data;
+    expect(bp.market.active).toBe(122 - extra.length);
+    expect(bp.market.excluded).toBe(extra.length);
+    expect((await call("viewer", "GET", "/api/outlets")).data).toHaveLength(122);
+    expect((await call("viewer", "GET", "/api/outlets/excluded")).data.count).toBe(extra.length);
+
+    expect((await call("planner", "POST", "/api/outlets/restore", {})).data.restored).toBe(extra.length);
+    expect((await call("planner", "GET", "/api/rtm/blueprint")).data.market.active).toBe(122);
+  });
   it("optimizes as a background job and builds a plan on the saved settings", async () => {
     const body = { workingDays: [6, 7, 1, 2, 3, 4], workingDaysPerWeek: 6, cycleMode: "calendarMonth", planMonth: "2026-10", monthEdges: "wholeWeeks", cycleWorkingDays: 0, minVisitsPerDay: 8, maxVisitsPerDay: 12, weightMode: "isolation", distanceMode: "haversine", maxZoneRadiusKm: 30, maxHopKm: 4 };
     const started = await call("planner", "POST", "/api/optimize", body);

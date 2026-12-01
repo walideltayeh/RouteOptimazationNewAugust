@@ -180,7 +180,7 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   const seen = new Map<string, number>();
   for (const o of pts) { const k = `${o.name.trim().toLowerCase()}|${o.latitude.toFixed(5)}|${o.longitude.toFixed(5)}`; seen.set(k, (seen.get(k) ?? 0) + 1); }
   const dups = Array.from(seen.values()).reduce((s, n) => s + (n > 1 ? n - 1 : 0), 0);
-  if (dups > 0) checks.push({ id: "duplicates", status: "warn", title: `${fmt(dups)} likely duplicate${dups === 1 ? "" : "s"}: same name on the same spot.`, detail: "Review them on the Territory Map before rolling out." });
+  if (dups > 0) checks.push({ id: "duplicates", status: "warn", title: `${fmt(dups)} likely duplicate${dups === 1 ? "" : "s"}: same name on the same spot.`, detail: "Remove them above before you build, or keep them if they are different shops." });
   if (!headcount.fits) checks.push({ id: "band", status: "warn", title: `No team size fits ${band[0]}-${band[1]} visits a day exactly.`, detail: headcount.reason });
 
   const body: Record<string, unknown> = {

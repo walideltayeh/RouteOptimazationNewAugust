@@ -1,12 +1,12 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
+import { describeFailure } from "./http-errors";
 
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
     const text = (await res.text()) || res.statusText;
-    // The server answers errors as {message}; show that, not raw JSON.
-    let message = text;
-    try { const parsed = JSON.parse(text); if (parsed?.message) message = parsed.message; } catch {}
-    throw new Error(message);
+    // The server's own {message}, or - when the reply is a page from the
+    // host in front of it - who refused, instead of the page's HTML.
+    throw describeFailure(res.status, text, res.headers.get("content-type"));
   }
 }
 
