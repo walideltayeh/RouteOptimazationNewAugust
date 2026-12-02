@@ -22,6 +22,11 @@ npm run dev            # serves app + API on http://localhost:5000
 | `OSRM_URL` | for road distances | An OSRM routing server, e.g. `https://router.project-osrm.org` (public demo: fine for trials, not for production) or a self-hosted one with the country's map extract. With it, the "Road distances" mode prices every pair of a rep's outlets by road: day cuts, hop limit, stop order, kilometres, and the playback follows real streets. |
 | `OSRM_MAX_TABLE` | optional | Coordinates per table request (default 100, the demo server's cap). Raise it on a self-hosted server started with `--max-table-size` to fetch a rep's matrix in one request. |
 
+The maps are Mapbox GL. Arabic place names need Mapbox's right-to-left text
+plugin, or they are drawn as separate letters in reverse order; both maps set
+it (`client/src/lib/mapbox-rtl.ts`), and it is fetched from Mapbox only when a
+label needs it.
+
 ## RTM Studio: the plan in two clicks
 
 The dashboard opens on **RTM Studio**.

@@ -1,5 +1,6 @@
 import { useState, useMemo, useRef, useEffect } from "react";
 import mapboxgl from 'mapbox-gl';
+import { enableRtlText } from '@/lib/mapbox-rtl';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -951,6 +952,7 @@ function RepMapView() {
   useEffect(() => {
     if (!mapContainer.current || !resolvedMapboxToken || map.current) return;
     mapboxgl.accessToken = resolvedMapboxToken;
+    enableRtlText();   // Arabic place names joined and right to left
 
     try {
       const mapInstance = new mapboxgl.Map({

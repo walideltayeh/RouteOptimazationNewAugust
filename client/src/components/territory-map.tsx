@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useMemo } from 'react';
 import mapboxgl from 'mapbox-gl';
+import { enableRtlText } from '@/lib/mapbox-rtl';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -530,6 +531,7 @@ function TerritoryMapView({ className }: TerritoryMapProps) {
         return;
       }
       mapboxgl.accessToken = resolvedMapboxToken;
+      enableRtlText();   // Arabic place names joined and right to left
 
       // No home city: the outlets decide where the map goes (fitBounds on
       // render). Until they load, show the world rather than someone else's
