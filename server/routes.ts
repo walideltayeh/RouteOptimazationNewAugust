@@ -59,6 +59,7 @@ import {
   insertRoleHierarchySchema,
   ROLE_PRESETS,
   type InsertSchedule, 
+  type InsertOutlet,
   type InsertRoleSchedule,
   type Rep, 
   type Outlet,
@@ -3985,7 +3986,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       
       const parsed = insertOutletSchema.safeParse(req.body);
       if (!parsed.success) {
-        return res.status(400).json({ message: "Invalid outlet data", errors: parsed.error.errors });
+        return res.status(400).json({ message: "Invalid outlet data", errors: parsed.error.issues });
       }
       
       const outlet = await storage.createOutlet(parsed.data);
@@ -4583,7 +4584,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           const clientCode = normalizedRow['clientcode'] || normalizedRow['outletcode'] || normalizedRow['code'] ||
                   normalizedRow['customercode'] || normalizedRow['shopcode'] || normalizedRow['storecode'] ||
                   row['Client Code'] || row['Outlet Code'] || row['Code'] || '';
-          const outlet: typeof insertOutletSchema._type = {
+          const outlet: InsertOutlet = {
             name: outletName.toString().trim(),
             code: clientCode ? String(clientCode).trim() : null,
             address: normalizedRow['address'] || normalizedRow['addr'] || normalizedRow['streetaddress'] ||
