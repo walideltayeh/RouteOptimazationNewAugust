@@ -325,6 +325,18 @@ npm test        # vitest: unit tests plus an end-to-end API test on a temp data 
 npm run build   # client bundle + server bundle into dist/
 ```
 
+**Dependencies.** `npm audit` is clean, and it has to stay that way to
+deploy: Replit refuses to install a package version with a critical
+advisory, and the publish then fails before the build. Two things are not
+what `npm install <name>` would give:
+
+- `xlsx` is SheetJS 0.20.3 from `vendor/xlsx-0.20.3.tgz`. SheetJS stopped
+  publishing to npm at 0.18.5, which has known vulnerabilities; fixed
+  releases come from cdn.sheetjs.com. To update, download the new tarball
+  into `vendor/` and point `package.json` at it.
+- `overrides` in `package.json` makes `drizzle-kit`'s bundled loader use the
+  project's `esbuild` instead of the old one it pins.
+
 The client is split by screen: signing in loads about 160 kB (gzipped) of
 script, and the map library (the larger part of the app) only when a map
 is opened.
