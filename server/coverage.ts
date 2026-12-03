@@ -27,12 +27,6 @@
  *     that much work, in one piece: ground the route engine can cut into
  *     territories that do not cross.
  *
- * When the plan fixes where the reps' days start and end - one depot for
- * the team, or a point per rep - there is no question of where to base a
- * rep. Every area is then priced from those points: the drive out to it and
- * back, each day worked there, in place of the flat commute. The far side of
- * the market costs what it really costs, and a short budget stays near home.
- *
  * Pure and deterministic: outlets, places, population cells and the
  * workday model come in.
  */
@@ -59,9 +53,9 @@ export interface CoverageArea {
   repDays: number; reps: number;
   /** Share of the working time that is spent in outlets, not on the road. */
   sellingShare: number;
-  /** Kilometres to the town it is worked from; 0 for the town itself. With fixed start points, kilometres from the nearest of them. */
+  /** Kilometres to the town it is worked from; 0 for the town itself. */
   awayKm: number;
-  /** The town it is worked from, when that is a drive away. With fixed start points, the name of the nearest. */
+  /** The town it is worked from, when that is a drive away. */
   workedFrom: string | null;
   /** People its outlets serve. */
   people: number;
@@ -100,8 +94,6 @@ export interface CoveragePlan {
   areas: CoverageArea[];
   cities: CoverageCity[];
   notes: string[];
-  /** The areas are priced from the plan's fixed start and end points, not from towns that could base a rep. */
-  fixedEnds: boolean;
 }
 export interface CoverageInput {
   outlets: CoverageOutlet[];
@@ -115,14 +107,6 @@ export interface CoverageInput {
   maxVisitsPerDay?: number;
   /** A budget of this many reps or more covers everything, whatever the arithmetic here says: the team size the blueprint recommends. */
   coverAllFrom?: number;
-  /**
-   * When the plan fixes where days start or end: the minutes a day spent
-   * getting to the first call and back from the last, for a day worked at a
-   * spot. Replaces the flat commute and the drive from a base town.
-   */
-  dayAccess?: ((lat: number, lng: number) => number) | null;
-  /** The fixed points themselves, to say how far an area is from them. */
-  fixedPoints?: { lat: number; lng: number; label?: string }[];
 }
 
 const HOP_CAP_KM = 6;        // driving between calls is counted up to this, as in the blueprint
@@ -161,17 +145,14 @@ export function planCoverage(inp: CoverageInput): CoveragePlan {
   const wd = inp.workday ?? DEFAULT_WORKDAY;
   const D = Math.max(1, Math.round(inp.cycleDays));
   const X = Math.max(1, Math.floor(inp.budgetReps));
-  // With fixed start and end points the drive to the area and back is priced area by area, so no flat commute comes off the day.
-  const fixed = inp.dayAccess ?? null;
-  const commute = fixed ? 0 : wd.commuteMinutes;
-  const productive = wd.shiftMinutes - wd.breakMinutes - commute;          // a full day in outlets and between them
-  const planned = 0.95 * wd.shiftMinutes - wd.breakMinutes - commute;      // what a day is planned to, as the blueprint does
+  const productive = wd.shiftMinutes - wd.breakMinutes - wd.commuteMinutes;          // a full day in outlets and between them
+  const planned = 0.95 * wd.shiftMinutes - wd.breakMinutes - wd.commuteMinutes;      // what a day is planned to, as the blueprint does
   const os = inp.outlets;
   const n = os.length;
   const zero: CoverageTotals = { areas: 0, outlets: 0, visits: 0, repDays: 0, reps: 0, people: 0 };
   if (n === 0) {
     return { budgetReps: X, mode: "all", basis: "density", populationSource: "none", cycleDays: D, minimumReps: 0, hoursPerDayIfAll: 0,
-      capacityRepDays: X * D, all: zero, covered: zero, team: [], areas: [], cities: [], notes: [], fixedEnds: !!inp.dayAccess };
+      capacityRepDays: X * D, all: zero, covered: zero, team: [], areas: [], cities: [], notes: [] };
   }
 
   // ---- the ground, in kilometres from the middle of the universe
@@ -404,30 +385,14 @@ export function planCoverage(inp: CoverageInput): CoveragePlan {
     for (const a of draft) { const d = Math.hypot(h.x - a.cx, h.y - a.cy); if (d < a.toBase[k]) a.toBase[k] = d; }
   }
   for (const a of draft) if (a.own >= 0) a.toBase[a.own] = 0;
-  // With fixed points: each area's daily drive from them and back, and how far it is from the nearest.
-  const fixedAt = fixed ? draft.map(a => Math.max(0, fixed(lat0 + a.cy / 111, lng0 + a.cx / kx))) : null;
-  const fixedFrom = draft.map(a => {
-    let km = Infinity, label: string | null = null;
-    for (const p of inp.fixedPoints ?? []) { const d = Math.hypot(toX(p.lng) - a.cx, toY(p.lat) - a.cy); if (d < km) { km = d; label = p.label ?? null; } }
-    return { km: Number.isFinite(km) ? km : 0, label };
-  });
-  /** The drive a cycle of an area's visits costs: from a base town `awayKm` off, or from the fixed points. */
-  const accessOf = (a: typeof draft[number], awayKm: number) => {
-    if (fixedAt) {
-      // A day there has what the drive leaves of it; that sets how many days the area takes.
-      const perDay = fixedAt[a.gi];
-      return Math.max(a.w / Math.max(60, productive - perDay), Math.min(a.maxVf, D)) * perDay;
-    }
-    // Away from its base: the drive out and back, each day worked there.
-    const trips = Math.max(a.w / productive, Math.min(a.maxVf, D));
-    return awayKm > 0 ? trips * 2 * (awayKm * wd.detourFactor / ACCESS_KMH) * 60 : 0;
-  };
   /** Where an area is worked from, and what the drive costs, given the towns that base a rep. */
   const place = (a: typeof draft[number], open: boolean[]) => {
     let k = -1, awayKm = Infinity;
     for (let j = 0; j < bases.length; j++) if (open[j] && a.toBase[j] < awayKm) { awayKm = a.toBase[j]; k = j; }
     if (!isFinite(awayKm)) awayKm = 0;
-    return { base: k, awayKm, access: accessOf(a, awayKm) };
+    // Away from its base: the drive out and back, each day worked there.
+    const trips = Math.max(a.w / productive, Math.min(a.maxVf, D));
+    return { base: k, awayKm, access: awayKm > 0 ? trips * 2 * (awayKm * wd.detourFactor / ACCESS_KMH) * 60 : 0 };
   };
   const everyBase = bases.map(() => true);
   for (const a of draft) {
@@ -480,7 +445,8 @@ export function planCoverage(inp: CoverageInput): CoveragePlan {
     const repMinutes = planned * D, repVisits = inp.maxVisitsPerDay && inp.maxVisitsPerDay > 0 ? D * inp.maxVisitsPerDay : Infinity;
     const from = (i: number, k: number) => {
       const a = draft[i], awayKm = a.toBase[k];
-      return { base: k, awayKm, access: accessOf(a, awayKm) };
+      const trips = Math.max(a.w / productive, Math.min(a.maxVf, D));
+      return { base: k, awayKm, access: awayKm > 0 ? trips * 2 * (awayKm * wd.detourFactor / ACCESS_KMH) * 60 : 0 };
     };
     const workedFrom = draft.map(() => -1);
     // Which areas touch: a rep's districts are neighbours of each other, so their month is one
@@ -590,8 +556,8 @@ export function planCoverage(inp: CoverageInput): CoveragePlan {
       callMinutes: Math.round(a.call), travelMinutes: Math.round(a.travel), accessMinutes: Math.round(placed[i].access),
       repDays: Math.round(repDays * 10) / 10, reps: Math.round((repDays / D) * 100) / 100,
       sellingShare: Math.round((a.call / cost) * 100) / 100,
-      awayKm: Math.round((fixedAt ? (fixedFrom[i].km > 3 ? fixedFrom[i].km : 0) : placed[i].awayKm) * 10) / 10,
-      workedFrom: fixedAt ? (fixedFrom[i].km > 3 ? fixedFrom[i].label ?? "the start point" : null) : placed[i].awayKm > 0 ? baseCity[placed[i].base] ?? null : null,
+      awayKm: Math.round(placed[i].awayKm * 10) / 10,
+      workedFrom: placed[i].awayKm > 0 ? baseCity[placed[i].base] ?? null : null,
       people: Math.round(a.people), peoplePerRepDay: Math.round(a.people / Math.max(1e-9, repDays)),
       value: hasValues ? Math.round(a.p.reduce((s, q) => s + Math.max(0, os[q.i].value ?? 0), 0)) : null,
       score: meanReturn > 0 ? Math.round(((a.worth / cost) / meanReturn) * 100) : 100,
@@ -627,16 +593,15 @@ export function planCoverage(inp: CoverageInput): CoveragePlan {
   if (basis === "value") notes.push("Areas are ranked on the sales values in your file, per rep-day.");
   if (basis === "density") notes.push("There are no population figures for this market, so areas are ranked on how much of a rep's day they turn into selling time.");
   if (source === "towns" && basis === "population") notes.push("There is no population grid for this country; people are estimated from the populations of its towns.");
-  if (fixedAt) notes.push("Each area is priced with the drive from your start points and back to your end points, every day it is worked.");
   return {
     budgetReps: X, mode, basis, populationSource: source, cycleDays: D,
     minimumReps: Math.max(1, Math.ceil(fullCost / (planned * D) - 1e-9)),
-    hoursPerDayIfAll: Math.round(((fullCost / (X * D) + commute + wd.breakMinutes) / 60) * 10) / 10,
+    hoursPerDayIfAll: Math.round(((fullCost / (X * D) + wd.commuteMinutes + wd.breakMinutes) / 60) * 10) / 10,
     capacityRepDays: X * D,
     all: { areas: draft.length, outlets: n, visits: draft.reduce((s, a) => s + visitsOf(a), 0), repDays: Math.round((fullCost / planned) * 10) / 10,
       reps: Math.round((fullCost / planned / D) * 100) / 100, people: Math.round(draft.reduce((s, a) => s + a.people, 0)) },
     covered: total(areas.filter(a => a.selected)),
     team: bases.map((_, k) => ({ city: baseCity[k], reps: repsAt[k] })).filter(t => t.reps > 0).sort((u, v) => v.reps - u.reps || (u.city < v.city ? -1 : 1)),
-    areas, cities, notes, fixedEnds: !!fixedAt,
+    areas, cities, notes,
   };
 }

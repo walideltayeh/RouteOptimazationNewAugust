@@ -59,11 +59,12 @@ The dashboard opens on **RTM Studio**.
    day ends - back at the start point, at the last call, or at another place.
    A point is typed as coordinates (`33.8938, 35.5018`, in most of the ways
    people write them) or pasted as a map link that carries them. The answer
-   is saved as it is given and the blueprint follows at once: the drive from
-   the start point and back is counted in every day, so the calls a day and
-   the team size below it are worked out with it (see *Start and end points*
-   below). A point hundreds of kilometres from every outlet is refused; one
-   typed longitude-first is turned round and said so.
+   is saved as it is given. It does not change the plan itself - the same
+   team, the same territories, the same outlets on the same days as with
+   nothing fixed - only where each day's route starts and ends, and the
+   drive that is counted for it (see *Start and end points* below). A point
+   hundreds of kilometres from every outlet is refused; one typed
+   longitude-first is turned round and said so.
 
    **Then the team and the budget.** The blueprint states what full coverage
    takes - *Covering all 3,252 outlets takes 15 reps* - and asks *How many
@@ -119,38 +120,37 @@ another way (a duplicate held out, say), the steps are dropped instead of
 being restored over something they no longer fit.
 
 **Start and end points.** Where the plan fixes them, a day is a route
-*between* them (`server/route-ends.ts`, `server/route-order.ts`):
+*between* them (`server/route-ends.ts`, `server/route-order.ts`). They are
+applied last, to a plan that is already made:
 
-- *Stop order.* The day's stops are ordered with the drive from the start
-  point to the first stop and from the last stop to the end point counted in,
-  so a day begins on the side of its area the rep arrives from and finishes
-  on the side they leave by; a round trip from a depot becomes a loop. Those
-  two legs are the way to work, not hops between calls, so the hop limit
-  does not apply to them.
-- *Day length.* The flat 40-minute allowance is replaced, side by side, by
-  the real drive: town speed for the first five kilometres, open road beyond,
-  or the road server's own time when one is in use. A day with only its
-  start fixed keeps half the allowance for the way home.
-- *Calls a day and team size.* A day far from its start point holds fewer
-  calls. The blueprint adds up the days the market takes from the points -
-  each visit counted as the share of a day it uses where it lies - so the
-  visits band and the team size follow the real drive; when days are
-  balanced by working time, territories and days far from the start point
-  get fewer outlets. With a list of bases, each base takes only the work its
-  reps can do; what is left over is served from the next base.
-- *Who gets which territory.* Territories are cut for the outlets first.
-  With a list, each listed rep is then seated at the territory that keeps the
-  whole team's daily drive shortest. A team larger than the list leaves the
-  other reps unfixed; a list longer than the team leaves its worst-placed
-  seats empty.
-- *Where it shows.* The scorecard counts the legs in kilometres and hours,
-  says how much of an average day they are, and warns when that is a fifth
-  of the shift or more. The month calendar, the route sheets (a *Start* row
-  before the first stop and an *End* row after the last), the journey-plan
-  workbook and the Rep Map show them, and every later rebuild - a lasso edit,
-  a move, *Reoptimize* - keeps routing between the same points.
-- *On a budget.* The coverage plan prices every area with the drive from the
-  start points and back, so a short budget stays near them.
+- *The plan does not change.* The team size, the visits band, how days are
+  balanced, the territories, which outlet is visited on which day, and the
+  areas a short budget picks are all worked out exactly as with nothing
+  fixed. A plan built with a depot and one built without it have the same
+  reps, the same territories and the same days; the tests hold them to that.
+- *Stop order.* Once a day's outlets are settled, they are put in order with
+  the drive from the start point to the first stop and from the last stop to
+  the end point counted in, so a day begins on the side of its area the rep
+  arrives from and finishes on the side they leave by; a round trip from a
+  depot becomes a loop. Those two legs are the way to work, not hops between
+  calls, so the hop limit does not apply to them.
+- *Day length, as reported.* The flat 40-minute allowance is replaced, side
+  by side, by the real drive: town speed for the first five kilometres, open
+  road beyond, or the road server's own time when one is in use. A day with
+  only its start fixed keeps half the allowance for the way home.
+- *Who gets which territory.* With a list, each listed rep is seated at the
+  territory that keeps the whole team's daily drive shortest. A team larger
+  than the list leaves the other reps unfixed; a list longer than the team
+  leaves its worst-placed seats empty.
+- *Where it shows.* The blueprint says what the drive comes to on an average
+  day and, when that is well over the allowance, how much longer days will
+  run and what team would absorb it - as advice; the recommendation stays.
+  The scorecard counts the legs in kilometres and hours, says how much of an
+  average day they are, and warns when that is a fifth of the shift or more.
+  The month calendar, the route sheets (a *Start* row before the first stop
+  and an *End* row after the last), the journey-plan workbook and the Rep
+  Map show them, and every later rebuild - a lasso edit, a move,
+  *Reoptimize* - keeps routing between the same points.
 
 **Coverage on a budget.** When the budget holds fewer reps than the market
 needs, stretching them over everything gives days nobody can work. The app

@@ -10,7 +10,7 @@ import { solveBalancedGroups } from "./balanced-solver";
 import { detectGeoOutliers, type GeoOutlier } from "./geo-outliers";
 import { classifyChannel, callMinutesFor, chooseHeadcount, kthNeighbourKm, DEFAULT_WORKDAY, dayMinutes, guessWorkingWeek, median, type DayAccess } from "./rtm";
 import { cleanRouteEnds, repsNamed, describeEnds, samePoint, formatPoint, type RepEnds, type RouteEndsSetting } from "@shared/route-ends";
-import { accessByOutlet, accessFromLegs, accessMinutesAt, accessMinutesFor, anchorsOf, assignEnds, checkRouteEnds } from "./route-ends";
+import { accessByOutlet, accessFromLegs, anchorsOf, assignEnds, checkRouteEnds } from "./route-ends";
 import type { RouteEnds as StopAnchors } from "./route-order";
 import { buildBlueprint } from "./blueprint";
 import { planCoverage, type CoveragePlan } from "./coverage";
@@ -286,9 +286,12 @@ function optimizeRoute(outlets: Outlet[], anchors?: StopAnchors | null): Outlet[
 
 // ---- Fixed start and end points ---------------------------------------------
 // A rep whose day starts at a depot, or ends at home, carries those points
-// on the rep record (routeEnds). Everything that orders or times a day reads
-// them from there: a full build, a rebuild after an edit, the scorecard, the
-// calendar, the route sheets and the export.
+// on the rep record (routeEnds). They decide two things and nothing else:
+// the order a day's stops are driven in, which runs from the start point to
+// the end point, and what is reported - the scorecard, the calendar, the
+// route sheets and the export count the drive at both ends of the day.
+// Team size, territories and which outlet is visited on which day are
+// planned exactly as with nothing fixed.
 
 /** Where this rep's day starts and ends, when the plan fixes either. */
 function endsOf(rep: { routeEnds?: unknown } | null | undefined): RepEnds | null {
@@ -311,8 +314,6 @@ function fixedLegs(ends: RepEnds | null, stops: { latitude: number; longitude: n
     endDriveMinutes: ends.end ? free(last.latitude, last.longitude, ends.end.lat, ends.end.lng) : null,
   };
 }
-const accessOfLegs = (legs: FixedLegs | null): DayAccess | undefined =>
-  legs ? accessFromLegs(legs.startKm, legs.endKm, getDistanceMode() === 'road', DEFAULT_WORKDAY, { start: legs.startDriveMinutes, end: legs.endDriveMinutes }) : undefined;
 const round2 = (v: number | null) => (v == null ? null : Math.round(v * 100) / 100);
 /** The legs as they are saved on a day route. */
 const legFields = (legs: FixedLegs | null) => ({
@@ -324,14 +325,6 @@ type StoredLegs = { totalDistance?: number | null; startKm?: number | null; endK
 /** Legs saved with a day still stand unless the day was changed by hand since (its distance is then blank) or was saved without them. */
 const legsSaved = (s: StoredLegs, ends: RepEnds) =>
   s.totalDistance != null && (s.startKm != null || !ends.start) && (s.endKm != null || !ends.end);
-
-/** A stored day's fixed legs for the planning passes: as saved, or measured again on the distances in force. */
-function plannedAccess(s: StoredLegs, ends: RepEnds | null, stops: { latitude: number; longitude: number }[]): DayAccess | undefined {
-  if (!ends || stops.length === 0) return undefined;
-  return accessOfLegs(legsSaved(s, ends)
-    ? { startKm: s.startKm ?? null, endKm: s.endKm ?? null, startDriveMinutes: s.startDriveMinutes ?? null, endDriveMinutes: s.endDriveMinutes ?? null }
-    : fixedLegs(ends, stops));
-}
 
 /**
  * A stored day's fixed legs for what is shown: road kilometres and the road
@@ -2730,64 +2723,28 @@ let balanceBy: 'visits' | 'time' = 'visits';
 let workloadMean = 0;
 const workloadWeight = new Map<string, number>();
 const wOf = (o: { id: string }) => (balanceBy === 'time' ? workloadWeight.get(o.id) ?? 1 : 1);
-// The start and end points the plan in force was built with (the reps
-// carry their own; this is the team's setting, for work that is weighed
-// before a rep is known), and whether the team is larger than the reps it
-// names, so that some reps have no fixed point.
-let planRouteEnds: RouteEndsSetting = { mode: 'none' };
-let planSomeRepsUnfixed = false;
-/**
- * How much more of a day a visit takes at a place because of the drive from
- * the start point and back to the end point. A day there has what that
- * drive leaves of it, so every call uses a larger share of the day: with 200
- * minutes on the road a day holds 250 minutes of selling where a day at the
- * flat allowance holds 410, and a call there weighs 410/250 of one. Exactly
- * 1 at the flat allowance, so plans with nothing fixed weigh as before.
- */
-function accessFactor(accessMinutes: number): number {
-  const day = DEFAULT_WORKDAY.shiftMinutes - DEFAULT_WORKDAY.breakMinutes;
-  return (day - DEFAULT_WORKDAY.commuteMinutes) / Math.max(60, day - accessMinutes);
-}
-/** Minutes a visit takes in the outlet and getting to it from its neighbours, before any drive from a start point. */
+/** Minutes a visit takes in the outlet and getting to it from its neighbours. */
 function visitMinutes(outlets: Outlet[]): number[] {
   const nn = kthNeighbourKm(outlets, 2);
   return outlets.map((o, i) => callMinutesFor(o, 15, true) + (Math.min(nn[i], 6) * DEFAULT_WORKDAY.detourFactor / DEFAULT_WORKDAY.speedKmh) * 60);
 }
-const clampWeight = (w: number) => Math.max(0.3, Math.min(4, w));
-/**
- * Sets the weights for a full run: the mean is taken over the whole universe
- * and kept for rebuilds. Before reps have territories, the drive from the
- * start points is each outlet's from the base that will serve it, each base
- * holding only the reps it has (server/route-ends.ts); `team` is the team
- * size when the caller fixed one.
- */
-function prepareWorkloadWeights(outlets: Outlet[], team: number | null = null) {
+/** Sets the weights for a full run: the mean is taken over the whole universe and kept for rebuilds. */
+function prepareWorkloadWeights(outlets: Outlet[]) {
   workloadWeight.clear();
   if (balanceBy !== 'time' || outlets.length === 0) return;
-  const base = visitMinutes(outlets);
-  const access = planRouteEnds.mode === 'none' ? null
-    : accessByOutlet(planRouteEnds, outlets, outlets.map((o, i) => (o.visitFrequency || 1) * base[i]), team);
-  const raw = base.map((b, i) => (access ? b * accessFactor(access[i]) : b));
+  const raw = visitMinutes(outlets);
   const visits = outlets.reduce((s, o) => s + (o.visitFrequency || 1), 0);
   workloadMean = outlets.reduce((s, o, i) => s + (o.visitFrequency || 1) * raw[i], 0) / Math.max(1, visits);
-  outlets.forEach((o, i) => workloadWeight.set(o.id, clampWeight(raw[i] / Math.max(1e-6, workloadMean))));
+  outlets.forEach((o, i) => workloadWeight.set(o.id, Math.max(0.3, Math.min(4, raw[i] / Math.max(1e-6, workloadMean)))));
 }
-/**
- * For a rebuild after a restart: weigh any outlet not yet weighed against
- * the saved mean. The rep is known by then, so the drive is the one from
- * that rep's own start and end points.
- */
-function ensureWorkloadWeights(outlets: Outlet[], rep?: Rep) {
+/** For a rebuild after a restart: weigh any outlet not yet weighed against the saved mean. */
+function ensureWorkloadWeights(outlets: Outlet[]) {
   if (balanceBy !== 'time') return;
   const missing = outlets.filter(o => !workloadWeight.has(o.id));
   if (missing.length === 0) return;
-  const base = visitMinutes(outlets);
-  const ends = rep ? endsOf(rep) : null;
-  const factor = (o: Outlet) => planRouteEnds.mode === 'none' ? 1
-    : accessFactor(rep ? accessMinutesFor(ends, o.latitude, o.longitude) : accessMinutesAt(planRouteEnds, o.latitude, o.longitude, DEFAULT_WORKDAY, planSomeRepsUnfixed));
-  const raw = base.map((b, i) => b * factor(outlets[i]));
+  const raw = visitMinutes(outlets);
   const mean = workloadMean > 0 ? workloadMean : raw.reduce((a, b) => a + b, 0) / Math.max(1, raw.length);
-  outlets.forEach((o, i) => { if (!workloadWeight.has(o.id)) workloadWeight.set(o.id, clampWeight(raw[i] / mean)); });
+  outlets.forEach((o, i) => { if (!workloadWeight.has(o.id)) workloadWeight.set(o.id, Math.max(0.3, Math.min(4, raw[i] / mean))); });
 }
 // Room below and above a mean for the day band. When the floor is above the
 // mean (or the ceiling below it) the rep count could not honour the band at
@@ -2853,8 +2810,6 @@ interface PlanSettings {
   hopAuto?: boolean;
   /** Where the reps' days start and end, as the plan was built; the reps carry their own points. */
   routeEnds?: RouteEndsSetting;
-  /** The team is larger than the reps `routeEnds` names: the rest have no fixed point. */
-  someRepsUnfixed?: boolean;
 }
 // Kept in the blob store - Postgres on the published site - like the rest of
 // the app's state; see persist.ts.
@@ -2896,8 +2851,6 @@ function applyPlanSettings(): PlanSettings | null {
   setBarriers(planSettings.barriers ?? []);
   balanceBy = planSettings.balanceBy === 'time' ? 'time' : 'visits';
   workloadMean = planSettings.workloadMean ?? 0;
-  planRouteEnds = cleanRouteEnds(planSettings.routeEnds);
-  planSomeRepsUnfixed = planSettings.someRepsUnfixed === true;
   return planSettings;
 }
 
@@ -3029,7 +2982,7 @@ async function buildAnchorAwareSchedulesFromZones(rep: Rep, zoneGroups: Outlet[]
   // overflows and this is exactly the old vf/4.
   const runLoadOf = unitLoad((o: Outlet) => (Math.min(o.visitFrequency ?? 1, cycleRuns) / cycleRuns) * wOf(o));
   const repOutlets = zoneGroups.flat();
-  ensureWorkloadWeights(repOutlets, rep);
+  ensureWorkloadWeights(repOutlets);
   if (repOutlets.length === 0) return [];
 
   // Real road distances between every pair of this rep's outlets, when a
@@ -3603,8 +3556,9 @@ function emitMonth(
   pocketCellsByRep.set(rep.id, pocketCells);
   const schedules: InsertSchedule[] = [];
   const groupByOutlet = new Map<string, Set<number>>();
-  // Where this rep's day starts and ends, if the plan fixes it: the stop
-  // order runs between those points and the day's length counts the drive.
+  // Where this rep's day starts and ends, if the plan fixes it. It comes in
+  // only at the very end, when each finished day's stops are put in order:
+  // which outlets share a day is settled first, as with nothing fixed.
   const ends = endsOf(rep);
   const anchors = anchorsOf(ends);
 
@@ -3620,9 +3574,8 @@ function emitMonth(
       repeats,
       dist: (a, b) => geoDist(a.latitude, a.longitude, b.latitude, b.longitude),
       callMinutes: o => callMinutesFor(o, 15, true),
-      dayMinutes: (call, km, tour, like) => dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, tour ? routeRoadMinutes(tour) : undefined,
-        accessOfLegs(fixedLegs(ends, tour ?? like ?? []))).total,
-      order: stops => optimizeRoute(stops, anchors),
+      dayMinutes: (call, km, tour) => dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, tour ? routeRoadMinutes(tour) : undefined).total,
+      order: stops => optimizeRoute(stops),
       shiftMinutes: DEFAULT_WORKDAY.shiftMinutes,
       visitsBand: balanceBy === 'visits' && dayVisitsMin > 0 && dayVisitsMax > 0 ? { min: dayVisitsMin, max: dayVisitsMax } : null,
       maxHopKm,
@@ -3747,7 +3700,6 @@ interface DayWas { visits: number; minutes: number }
 function monthBaseline(rep: Rep, stored: Schedule[], byId: Map<string, Outlet>): Map<string, DayWas> {
   const { dayGroups, cycleDays } = cycleShape(workingWeek.length || rep.workingDaysPerWeek || 5);
   const road = getDistanceMode() === 'road';
-  const ends = endsOf(rep);
   const out = new Map<string, DayWas>();
   for (const s of stored) {
     const at = cycleCellOf(s.week, s.dayOfWeek, workingWeek, dayGroups, cycleDays, cycleStartSlot);
@@ -3757,7 +3709,7 @@ function monthBaseline(rep: Rep, stored: Schedule[], byId: Map<string, Outlet>):
     if (stops.length === 0) continue;
     const call = stops.reduce((t, o) => t + callMinutesFor(o, 15, true), 0);
     const km = s.totalDistance ?? calculateTotalDistance(stops);
-    out.set(`${at.group}:${at.repeat - 1}`, { visits: stops.length, minutes: dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, s.driveMinutes ?? undefined, plannedAccess(s, ends, stops)).total });
+    out.set(`${at.group}:${at.repeat - 1}`, { visits: stops.length, minutes: dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, s.driveMinutes ?? undefined).total });
   }
   return out;
 }
@@ -3770,17 +3722,16 @@ function monthBaseline(rep: Rep, stored: Schedule[], byId: Map<string, Outlet>):
  * less than four days seven over: when a rep is given more than its days
  * can hold, spreading it is the better month.
  */
-function monthIssues(cells: ({ outletIds: unknown; routeOrder?: unknown; driveMinutes?: number | null } & StoredLegs)[], byId: Map<string, Outlet>, ends: RepEnds | null = null): number {
+function monthIssues(cells: { outletIds: unknown; totalDistance?: number | null; driveMinutes?: number | null }[], byId: Map<string, Outlet>): number {
   const road = getDistanceMode() === 'road';
   const banded = balanceBy === 'visits' && dayVisitsMin > 0 && dayVisitsMax > 0;
   let issues = 0;
   for (const c of cells) {
-    const order = ((c.routeOrder as string[]) || []).length > 0 ? (c.routeOrder as string[]) : ((c.outletIds as string[]) || []);
-    const stops = order.map(id => byId.get(id)).filter((o): o is Outlet => !!o);
+    const stops = ((c.outletIds as string[]) || []).map(id => byId.get(id)).filter((o): o is Outlet => !!o);
     if (stops.length === 0) continue;
     const call = stops.reduce((s, o) => s + callMinutesFor(o, 15, true), 0);
     const km = c.totalDistance ?? calculateTotalDistance(stops);
-    const minutes = dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, c.driveMinutes ?? undefined, plannedAccess(c, ends, stops)).total;
+    const minutes = dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, c.driveMinutes ?? undefined).total;
     const over = Math.max(0, minutes - DEFAULT_WORKDAY.shiftMinutes - 15) / 15;
     const gap = banded ? Math.max(0, dayVisitsMin - stops.length, stops.length - dayVisitsMax) : 0;
     issues += over * over + gap * gap;
@@ -3843,7 +3794,7 @@ async function replanKeepingDays(rep: Rep, repOutlets: Outlet[], stored: Schedul
   if (kept === 0) return null;
   const left = Array.from(daysBefore.keys()).filter(id => !byId.has(id)).length;
 
-  ensureWorkloadWeights(repOutlets, rep);
+  ensureWorkloadWeights(repOutlets);
   if (getDistanceMode() === 'road' && osrmConfigured()) {
     await prefetchOutletMatrix([...repOutlets.map(o => ({ lat: o.latitude, lng: o.longitude })), ...fixedPointsOf(rep)]);
   }
@@ -5962,13 +5913,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
         ? selectedOutlets
         : selectedOutlets.filter(o => !outlierIds.has(o.id));
 
+      // The points are held until the territories and the days are done:
+      // they play no part in the team size, the grouping or the balancing.
       const routeEnds = endsCheck.setting;
-      const askedReps = parseInt(String(req.body.reps ?? ''), 10);
-      planRouteEnds = routeEnds;
-      planSomeRepsUnfixed = routeEnds.mode === 'perRep' && askedReps >= 1 && repsNamed(routeEnds) < askedReps;
 
       balanceBy = req.body.balanceBy === 'time' ? 'time' : 'visits';
-      prepareWorkloadWeights(outlets, askedReps >= 1 ? askedReps : null);
+      prepareWorkloadWeights(outlets);
       if (balanceBy === 'time') {
         const ws = Array.from(workloadWeight.values()).sort((a, b) => a - b);
         console.log(`[workload] balancing by working time: ${workloadMean.toFixed(1)} min per average visit; weights ${ws[0]?.toFixed(2)} to ${ws[ws.length - 1]?.toFixed(2)} (median ${ws[Math.floor(ws.length / 2)]?.toFixed(2)})`);
@@ -6358,9 +6308,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
       const zoneAssignments = assignZonesToRepsBalanced(clusters, allReps, balanceTolerance);
-      // The territories are final: seat the reps. With one start and end for
-      // the team every rep gets it; with a list, each listed rep gets the
-      // territory that keeps the whole team's daily drive shortest.
+      // The territories are final, drawn as with nothing fixed: now seat the
+      // reps. With one start and end for the team every rep gets it; with a
+      // list, each listed rep gets the territory that keeps the whole team's
+      // daily drive shortest.
       const seated = assignEnds(routeEnds, repOutletGroups);
       for (let i = 0; i < allReps.length; i++) {
         const e = seated.ends[i] ?? null;
@@ -6368,7 +6319,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         allReps[i] = (await storage.updateRep(allReps[i].id, { routeEnds: e })) ?? { ...allReps[i], routeEnds: e };
         console.log(`[route-ends] ${allReps[i].name}: ${describeEnds(e)}`);
       }
-      planSomeRepsUnfixed = routeEnds.mode === 'perRep' && seated.unfixed > 0;
       {
         const visitsOf = (g: Outlet[]) => g.reduce((sum, o) => sum + (o.visitFrequency ?? 1), 0);
         const loads = repOutletGroups.map(visitsOf);
@@ -6653,7 +6603,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         balanceBy,
         workloadMean,
         routeEnds,
-        someRepsUnfixed: planSomeRepsUnfixed,
       });
 
       let capturedScenarioId: string | null = null;
@@ -6743,32 +6692,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
     const meta = await loadBlob(UPLOAD_META_KEY).then(t => (t ? JSON.parse(t) : null)).catch(() => null);
     const list = outlets ?? await storage.getOutlets();
     const ends = routeEndsFor(list);
-    // Each outlet's daily drive from the points, before reps have territories: with a list of bases,
-    // from the base that will serve it, each base holding only the reps it has.
-    const planned = list.filter(o => o.territory !== 'Excluded' && !(o.geoStatus === 'offset' || o.territory === 'Needs Review'));
-    const pool = planned.length > 0 ? planned : list;
-    const work = ends.usable.mode === 'perRep' ? visitMinutes(pool).map((m, i) => (pool[i].visitFrequency || 1) * m) : [];
-    const build = (team: number | null) => {
-      const access = ends.usable.mode === 'none' ? null : new Map(accessByOutlet(ends.usable, pool, work, team).map((m, i) => [pool[i].id, m]));
-      return buildBlueprint({
-        outlets: list,
-        saved: fromDataOnly && planSettings ? { ...planSettings, bandAuto: true, hopAuto: true } : planSettings,
-        upload: meta,
-        roadServer: osrmConfigured(),
-        choice,
-        access: access ? o => access.get(o.id) ?? DEFAULT_WORKDAY.commuteMinutes : null,
-      });
-    };
-    // The list is first taken to be the team. If the work needs another team
-    // size, the bases' shares are worked out again for it - more reps than
-    // listed have no fixed point; fewer leave the least useful seats empty -
-    // and once more if that moves the team size again.
-    let team: number | null = null;
-    let bp = build(team);
-    for (let pass = 0; pass < 2 && ends.usable.mode === 'perRep'; pass++) {
-      if (bp.headcount.reps === (team ?? repsNamed(ends.usable))) break;
-      team = bp.headcount.reps;
-      bp = build(team);
+    const build = (access: Map<string, number> | null) => buildBlueprint({
+      outlets: list,
+      saved: fromDataOnly && planSettings ? { ...planSettings, bandAuto: true, hopAuto: true } : planSettings,
+      upload: meta,
+      roadServer: osrmConfigured(),
+      choice,
+      access: access ? o => access.get(o.id) ?? DEFAULT_WORKDAY.commuteMinutes : null,
+    });
+    // The blueprint is the same with or without fixed points. With them it
+    // also says what the drive at the two ends of the day comes to, worked
+    // out for the team it recommends: with a list of bases, each outlet from
+    // the base that will serve it, each base holding only the reps it has.
+    let bp: ReturnType<typeof buildBlueprint>;
+    if (ends.usable.mode === 'none') bp = build(null);
+    else {
+      const planned = list.filter(o => o.territory !== 'Excluded' && !(o.geoStatus === 'offset' || o.territory === 'Needs Review'));
+      const pool = planned.length > 0 ? planned : list;
+      const perRep = ends.usable.mode === 'perRep';
+      const work = perRep ? visitMinutes(pool).map((m, i) => (pool[i].visitFrequency || 1) * m) : [];
+      const team = perRep ? build(null).headcount.reps : null;
+      bp = build(new Map(accessByOutlet(ends.usable, pool, work, team).map((m, i) => [pool[i].id, m])));
     }
     if (ends.problems.length > 0) bp.checks.push({ id: "route-ends", status: "fail", title: ends.problems[0], detail: "The start and end points are not used until this is corrected." });
     ends.warnings.forEach((w, i) => bp.checks.push({ id: `route-ends-${i + 1}`, status: "warn", title: w }));
@@ -6824,7 +6768,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const check = checkRouteEnds(setting, (await storage.getOutlets()).filter(o => o.territory !== 'Excluded'));
       if (check.problems.length > 0) return res.status(422).json({ message: check.problems[0], problems: check.problems });
       saveRouteEndsChoice(check.setting);
-      coverageCache.clear();
       console.log(`[route-ends] set: ${check.setting.mode === 'none' ? 'not fixed' : check.setting.mode === 'shared' ? describeEnds(check.setting.shared) : `${check.setting.bases?.length ?? 0} base(s) for ${repsNamed(check.setting)} rep(s)`}`);
       // What was put right on the way in (a point typed longitude-first) is said once, here.
       const view = await routeEndsView();
@@ -6852,10 +6795,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     const budget = reps ?? bp.headcount.reps;
     let h = 0;
     for (const o of universe) { const str = `${o.id}:${o.latitude}:${o.longitude}:${o.visitFrequency}:${o.timePerVisit}:${o.channel ?? ''}:${o.value ?? ''}`; for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0; }
-    const ends = routeEndsFor(asActive).usable;
-    const someRepsUnfixed = ends.mode === 'perRep' && repsNamed(ends) < budget;
-    const endsText = ends.mode === 'none' ? '' : JSON.stringify(ends) + someRepsUnfixed;
-    for (let i = 0; i < endsText.length; i++) h = (h * 31 + endsText.charCodeAt(i)) | 0;
     const key = `${universe.length}.${h}.${budget}.${cycleDays}.${maxVisitsPerDay ?? 0}.${bp.headcount.reps}`;
     let plan = coverageCache.get(key);
     if (!plan) {
@@ -6869,11 +6808,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
         budgetReps: budget, cycleDays, maxVisitsPerDay,
         // The team size the blueprint recommends covers everything, by the app's own word.
         coverAllFrom: bp.headcount.reps,
-        // Fixed start and end points: every area is priced with the drive from them and back.
-        dayAccess: ends.mode === 'none' ? null : (lat, lng) => accessMinutesAt(ends, lat, lng, DEFAULT_WORKDAY, someRepsUnfixed),
-        fixedPoints: ends.mode === 'shared'
-          ? [ends.shared?.start ?? ends.shared?.end].filter((p): p is NonNullable<typeof p> => !!p).map(p => ({ lat: p.lat, lng: p.lng, label: p.label ?? ends.shared?.label }))
-          : ends.mode === 'perRep' ? (ends.bases ?? []).map(b => ({ at: b.start ?? b.end, label: b.label })).filter(b => !!b.at).map(b => ({ lat: b.at!.lat, lng: b.at!.lng, label: b.at!.label ?? b.label })) : [],
       });
       console.log(`[coverage] ${universe.length} outlets, budget ${budget} of ${bp.headcount.reps}: ${plan.mode}, ${plan.covered.outlets} covered in ${plan.covered.areas} of ${plan.areas.length} areas (${Date.now() - started} ms)`);
       if (coverageCache.size >= 6) coverageCache.delete(coverageCache.keys().next().value as string);
@@ -8122,7 +8056,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             const keptPockets = pocketCellsByRep.get(rep.id);
             const byId = new Map(repOutlets.map(o => [o.id, o]));
             const fresh = await cutAfresh();
-            const freshIssues = monthIssues(fresh, byId, endsOf(rep)), keptIssues = monthIssues(keptMonth.schedules, byId, endsOf(rep));
+            const freshIssues = monthIssues(fresh, byId), keptIssues = monthIssues(keptMonth.schedules, byId);
             if (freshIssues < keptIssues - 1e-6) {
               console.log(`[keep-days] ${rep.name}: cut from scratch instead - days out of band or over the shift weigh ${freshIssues.toFixed(1)} against ${keptIssues.toFixed(1)} with the days kept`);
               schedules = fresh;

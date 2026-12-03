@@ -25,7 +25,7 @@ interface Blueprint {
   call: { avgMinutes: number; source: string };
   workload: {
     callMinutes: number; travelMinutesPerCall: number; sustainableCallsPerDay: number; dayHoursAtBand: number; shiftHours: number;
-    commuteMinutes: number; commuteSource: "allowance" | "start and end points";
+    commuteMinutes: number; driveFromPoints: number | null;
   };
   setup: {
     workingDays: number[]; weekLabel: string; weekSource: string; cycleWorkingDays: number; cycleMode: "fixed" | "calendarMonth";
@@ -448,9 +448,9 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
               {/* First, what the file holds twice: removed here, before anything is planned. */}
               <DuplicateReview canEdit={canEdit} onChanged={refreshAll} />
 
-              {/* Then where the days start and end: it sets how much of a day is left for calls, so it comes before the team. */}
+              {/* Then where the days start and end. It does not change the team or the grouping: only where each day's route begins and finishes. */}
               <RouteEndsCard key={uploads} canEdit={canEdit} teamSize={setup?.reps ?? null} onPending={setEndsPending}
-                commute={{ minutes: blueprint.workload.commuteMinutes, fromPoints: blueprint.workload.commuteSource === "start and end points" }} />
+                commute={{ minutes: blueprint.workload.driveFromPoints ?? blueprint.workload.commuteMinutes, fromPoints: blueprint.workload.driveFromPoints != null }} />
 
               {/* Then the team: what everything takes, what the budget holds, and where a smaller team should work. */}
               <div className="rounded-xl border bg-card p-4 shadow-xs lg:col-span-5" data-testid="rtm-team">
@@ -599,8 +599,7 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
                 {budget === null && <div className="flex items-start gap-3 rounded-xl border border-primary/15 bg-primary/[0.04] px-4 py-3 text-sm leading-relaxed" data-testid="rtm-workday">
                   <Clock className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
                   <span>
-                    A typical day: <strong>{blueprint.headcount.visitsPerDay}</strong> calls of about {Math.round(blueprint.workload.callMinutes)} min, plus driving
-                    {blueprint.workload.commuteSource === "start and end points" ? ` (${blueprint.workload.commuteMinutes} min of it from the start point and back)` : ""},
+                    A typical day: <strong>{blueprint.headcount.visitsPerDay}</strong> calls of about {Math.round(blueprint.workload.callMinutes)} min, plus driving,
                     is about <strong>{blueprint.workload.dayHoursAtBand} h</strong> of an {blueprint.workload.shiftHours}-hour shift.
                     {" "}Distances: {blueprint.setup.distanceMode === "road" ? "real roads" : "straight line"}; longest drive between calls {setup!.maxHopKm} km.
                   </span>

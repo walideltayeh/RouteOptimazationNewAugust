@@ -46,21 +46,9 @@ export function accessMinutesFor(ends: RepEnds | null | undefined, lat: number, 
 }
 
 /**
- * The same before reps have territories: from the shared points, or from
- * the base that serves this spot best. With `someRepsUnfixed` the team is
- * larger than the bases listed, so a spot far from all of them is worked by
- * a rep with no fixed points, at the flat allowance.
- */
-export function accessMinutesAt(setting: RouteEndsSetting | null | undefined, lat: number, lng: number, wd: WorkdayModel = DEFAULT_WORKDAY, someRepsUnfixed = false): number {
-  if (!setting || setting.mode === "none") return wd.commuteMinutes;
-  if (setting.mode === "shared") return accessMinutesFor(setting.shared, lat, lng, wd);
-  let best = someRepsUnfixed ? wd.commuteMinutes : Infinity;
-  for (const b of setting.bases ?? []) best = Math.min(best, accessMinutesFor(b, lat, lng, wd));
-  return Number.isFinite(best) ? best : wd.commuteMinutes;
-}
-
-/**
- * The same, outlet by outlet, holding each base to the reps it has.
+ * The same before reps have territories, outlet by outlet, holding each base
+ * to the reps it has. It feeds what the blueprint says about the drive; the
+ * plan itself is not built on it.
  *
  * "The nearest base" is not enough when a list says the city depot has
  * eight reps and the work around it needs ten: two reps' worth of that work
