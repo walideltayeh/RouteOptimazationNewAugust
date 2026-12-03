@@ -1,15 +1,18 @@
 import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { describeEnds, type RepEnds } from "@shared/route-ends";
 
 interface CalendarDay {
   week: number; dayOfWeek: number; date: string | null;
   calls: number; km: number; callMinutes: number; driveMinutes: number; minutes: number;
+  /** The drive from the rep's fixed start point and to the fixed end point, when the plan has them; included in km and driveMinutes. */
+  startKm?: number | null; endKm?: number | null; startMinutes?: number | null; endMinutes?: number | null;
 }
 export interface PlanCalendar {
   shiftMinutes: number; graceMinutes: number; workingDays: number[]; dated: boolean;
   band: { min: number; max: number } | null; kmBasis: "road" | "straight-line";
-  reps: { repId: string; name: string; days: CalendarDay[] }[];
+  reps: { repId: string; name: string; ends?: RepEnds | null; days: CalendarDay[] }[];
 }
 
 const DAY_SHORT = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -84,7 +87,8 @@ export default function MonthCalendar({ repId, onPickDay }: { repId: string; onP
                   key={`${w}:${d}`}
                   type="button"
                   onClick={() => onPickDay?.(d)}
-                  title={`${c.calls} calls · ${hours(c.callMinutes)} h in outlets · ${hours(c.driveMinutes)} h driving · ${c.km} km`}
+                  title={`${c.calls} calls · ${hours(c.callMinutes)} h in outlets · ${hours(c.driveMinutes)} h driving · ${c.km} km`
+                    + (c.startKm != null ? ` · ${c.startKm} km from the start point` : "") + (c.endKm != null ? ` · ${c.endKm} km to the end point` : "")}
                   className={`rounded-lg border px-2.5 py-2 text-left transition-colors hover:border-primary/50 hover:bg-primary/[0.04] ${over ? "border-destructive/40 bg-destructive/[0.06]" : "border-border bg-card"}`}
                   data-testid={`calendar-cell-${w}-${d}`}
                 >
@@ -103,8 +107,11 @@ export default function MonthCalendar({ repId, onPickDay }: { repId: string; onP
             }),
           ])}
         </div>
-        <p className="mt-3 text-xs text-muted-foreground">
-          The bar is the day against the {hours(shift)}-hour shift: calls, driving, commute and break. Red is more than {data.graceMinutes} minutes over.
+        <p className="mt-3 text-xs text-muted-foreground" data-testid="calendar-note">
+          {rep.ends && (rep.ends.start || rep.ends.end)
+            ? <><strong className="font-medium text-foreground">{describeEnds(rep.ends)}.</strong> The bar is the day against the {hours(shift)}-hour shift: calls, driving{rep.ends.start && rep.ends.end ? " (the drive from the start point and back to the end point included)" : rep.ends.start ? " (the drive from the start point included)" : " (the drive to the end point included)"} and break. </>
+            : <>The bar is the day against the {hours(shift)}-hour shift: calls, driving, commute and break. </>}
+          Red is more than {data.graceMinutes} minutes over.
         </p>
       </CardContent>
     </Card>

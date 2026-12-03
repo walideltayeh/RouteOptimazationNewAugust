@@ -7,6 +7,7 @@ import { useToast } from "@/hooks/use-toast";
 import { runJob, type JobProgress } from "@/lib/jobs";
 import DuplicateReview from "@/components/duplicate-review";
 import CoveragePlan, { type CoveragePlanView } from "@/components/coverage-plan";
+import RouteEndsCard from "@/components/route-ends-card";
 import { apiRequest } from "@/lib/queryClient";
 import {
   CloudUpload, Check, CheckCircle2, AlertTriangle, XCircle, Sparkles, MapPinned, Download, RotateCcw,
@@ -22,7 +23,10 @@ interface Blueprint {
   frequency: { vf1: number; vf2: number; vf3: number; vf4: number; monthlyVisits: number; assumedRows: number };
   channels: { key: string; label: string; count: number; callMinutes: number }[];
   call: { avgMinutes: number; source: string };
-  workload: { callMinutes: number; travelMinutesPerCall: number; sustainableCallsPerDay: number; dayHoursAtBand: number; shiftHours: number };
+  workload: {
+    callMinutes: number; travelMinutesPerCall: number; sustainableCallsPerDay: number; dayHoursAtBand: number; shiftHours: number;
+    commuteMinutes: number; commuteSource: "allowance" | "start and end points";
+  };
   setup: {
     workingDays: number[]; weekLabel: string; weekSource: string; cycleWorkingDays: number; cycleMode: "fixed" | "calendarMonth";
     minVisitsPerDay: number; maxVisitsPerDay: number; bandSource: string; maxHopKm: number;
@@ -41,6 +45,8 @@ interface RepScore {
   repId: string; name: string; outlets: number; monthlyVisits: number;
   visitsPerDay: { min: number; avg: number; max: number };
   kmPerMonth: number; kmPerDay: number; hoursPerDay: number; maxHoursPerDay: number; longHops: number; overlapPct: number;
+  /** Of kmPerDay, the drive from the fixed start point and back to the fixed end point; null when the rep has neither. */
+  fixedKmPerDay?: number | null;
 }
 interface Scorecard {
   grade: "A" | "B" | "C" | "D"; score: number; headline: string;
@@ -50,6 +56,7 @@ interface Scorecard {
     drivingHoursPerDay: number; callHoursPerDay: number; workdayHours: number; maxWorkdayHours: number; overloadedDays: number; shiftHours: number;
     routeOverlapPct: number; territoryOverlapPct: number; repBalancePct: number; longHops: number; longestHopKm: number; avoidableLongHops: number;
     kmBasis: string; driveTimeBasis?: "road-time" | "average-speed"; evenDaysPct: number; balanceBy: "visits" | "time";
+    fixedEnds?: { reps: number; kmPerDay: number; minutesPerDay: number; longestKm: number } | null;
   };
   checks: Check[];
   perRep: RepScore[];
@@ -199,6 +206,10 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
   const budgetTouched = useRef(false);
   // The areas the planner ticked in the coverage plan; null until they change the app's choice.
   const [picked, setPicked] = useState<Set<string> | null>(null);
+  // The start and end points on screen are not the ones saved yet (being typed, saved or refused): no build meanwhile.
+  const [endsPending, setEndsPending] = useState(false);
+  // A new file starts the start-and-end card afresh from what the server holds for it.
+  const [uploads, setUploads] = useState(0);
 
   const { data: outlets = [] } = useQuery<{ id: string }[]>({ queryKey: ["/api/outlets"] });
   const { data: schedules = [] } = useQuery<{ id: string }[]>({ queryKey: ["/api/schedules"] });
@@ -265,7 +276,7 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
 
   const refreshAll = () => {
     for (const key of ["/api/health", "/api/outlets", "/api/schedules", "/api/reps", "/api/dashboard/metrics", "/api/analysis", "/api/rtm/blueprint",
-      "/api/rtm/coverage", "/api/plan/scorecard", "/api/plan/previous", "/api/plan/calendar", "/api/plan/kpis", "/api/scenarios", "/api/outlets/excluded", "/api/outlets/duplicates", "/api/role-hierarchies", "/api/role-schedules"]) {
+      "/api/rtm/coverage", "/api/rtm/route-ends", "/api/plan/scorecard", "/api/plan/previous", "/api/plan/calendar", "/api/plan/kpis", "/api/scenarios", "/api/outlets/excluded", "/api/outlets/duplicates", "/api/role-hierarchies", "/api/role-schedules"]) {
       queryClient.invalidateQueries({ queryKey: [key] });
     }
   };
@@ -291,6 +302,7 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
       setReplan(true);
       setEdits({});
       setBudgetText(""); budgetTouched.current = false; setPicked(null);
+      setUploads(n => n + 1);
       refreshAll();
       toast({ title: `${fmt(data.analysis?.outlets ?? 0)} outlets loaded`, description: "Your RTM blueprint is ready below." });
     };
@@ -435,6 +447,10 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
             <div className="grid gap-5 lg:grid-cols-5" data-testid="rtm-blueprint">
               {/* First, what the file holds twice: removed here, before anything is planned. */}
               <DuplicateReview canEdit={canEdit} onChanged={refreshAll} />
+
+              {/* Then where the days start and end: it sets how much of a day is left for calls, so it comes before the team. */}
+              <RouteEndsCard key={uploads} canEdit={canEdit} teamSize={setup?.reps ?? null} onPending={setEndsPending}
+                commute={{ minutes: blueprint.workload.commuteMinutes, fromPoints: blueprint.workload.commuteSource === "start and end points" }} />
 
               {/* Then the team: what everything takes, what the budget holds, and where a smaller team should work. */}
               <div className="rounded-xl border bg-card p-4 shadow-xs lg:col-span-5" data-testid="rtm-team">
@@ -583,7 +599,8 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
                 {budget === null && <div className="flex items-start gap-3 rounded-xl border border-primary/15 bg-primary/[0.04] px-4 py-3 text-sm leading-relaxed" data-testid="rtm-workday">
                   <Clock className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
                   <span>
-                    A typical day: <strong>{blueprint.headcount.visitsPerDay}</strong> calls of about {Math.round(blueprint.workload.callMinutes)} min, plus driving,
+                    A typical day: <strong>{blueprint.headcount.visitsPerDay}</strong> calls of about {Math.round(blueprint.workload.callMinutes)} min, plus driving
+                    {blueprint.workload.commuteSource === "start and end points" ? ` (${blueprint.workload.commuteMinutes} min of it from the start point and back)` : ""},
                     is about <strong>{blueprint.workload.dayHoursAtBand} h</strong> of an {blueprint.workload.shiftHours}-hour shift.
                     {" "}Distances: {blueprint.setup.distanceMode === "road" ? "real roads" : "straight line"}; longest drive between calls {setup!.maxHopKm} km.
                   </span>
@@ -591,12 +608,17 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
 
                 <div className="flex flex-wrap items-center gap-3">
                   <Button variant="brand" size="lg" className="px-6" onClick={build} data-testid="rtm-build"
-                    disabled={!canEdit || bpLoading || choiceQs !== debouncedQs || (budget !== null && (!plan || covLoading)) || (short && tickedOutlets === 0)}>
+                    disabled={!canEdit || bpLoading || endsPending || choiceQs !== debouncedQs || (budget !== null && (!plan || covLoading)) || (short && tickedOutlets === 0)}>
                     <Sparkles className="h-4 w-4" /> {budget !== null && plan ? `Build for ${budget} rep${budget === 1 ? "" : "s"}${short ? ` · ${fmt(tickedOutlets)} outlets` : ""}` : "Build my RTM"}
                   </Button>
                   {hasPlan && <Button variant="ghost" className="" onClick={() => setReplan(false)}>Back to the current plan</Button>}
                   {canEdit && <Button variant="ghost" className="" onClick={() => fileInput.current?.click()}>Upload a different file</Button>}
                 </div>
+                {endsPending && canEdit && (
+                  <p className="text-xs text-muted-foreground" data-testid="rtm-build-waits">
+                    Finish the start and end points above, or set them to "Not fixed", to build.
+                  </p>
+                )}
               </div>
             </div>
           )
@@ -641,7 +663,9 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
               <Tile icon={Users} label="Reps" value={fmt(scorecard.kpis.reps)} sub={`${fmt(scorecard.kpis.dayRoutes)} day routes`} testid="rtm-kpi-reps" />
               <Tile icon={Store} label="Outlets planned" value={`${scorecard.kpis.coveragePct}%`} sub={`${fmt(scorecard.kpis.planned)}${scorecard.kpis.heldForReview ? ` · ${scorecard.kpis.heldForReview} held` : ""}`} testid="rtm-kpi-coverage" />
               <Tile icon={CalendarDays} label="Visits a day" value={`${scorecard.kpis.visitsPerDay.avg}`} sub={`${scorecard.kpis.visitsPerDay.min} to ${scorecard.kpis.visitsPerDay.max}`} />
-              <Tile icon={Route} label="Km a day" value={`${scorecard.kpis.kmPerDay}`} sub={`${fmt(scorecard.kpis.kmPerMonth)} a month · ${scorecard.kpis.kmBasis === "road" ? "road" : "straight line"}`} />
+              <Tile icon={Route} label="Km a day" value={`${scorecard.kpis.kmPerDay}`} testid="rtm-kpi-km"
+                sub={scorecard.kpis.fixedEnds ? `${scorecard.kpis.fixedEnds.kmPerDay} from the start point and back · ${scorecard.kpis.kmBasis === "road" ? "road" : "straight line"}`
+                  : `${fmt(scorecard.kpis.kmPerMonth)} a month · ${scorecard.kpis.kmBasis === "road" ? "road" : "straight line"}`} />
               <Tile icon={Clock} label="Workday" value={`${scorecard.kpis.workdayHours} h`} sub={`longest ${scorecard.kpis.maxWorkdayHours} h of ${scorecard.kpis.shiftHours}${scorecard.kpis.driveTimeBasis === "road-time" ? " · road times" : ""}`} />
               <Tile icon={Layers} label="Overlap" value={`${scorecard.kpis.routeOverlapPct}%`} sub={`territories ${scorecard.kpis.territoryOverlapPct}%`} />
               <Tile icon={Scale} label="Balance" value={`±${(scorecard.kpis.repBalancePct / 2).toFixed(1)}%`} sub={scorecard.kpis.balanceBy === "time" ? "by working time" : "by visits"} />
@@ -674,7 +698,7 @@ export default function RtmStudio({ canEdit }: { canEdit: boolean }) {
                           <td className="px-3 py-2 font-medium">{r.name}</td>
                           <td className="px-2 py-2 text-right tabular-nums">{fmt(r.outlets)}</td>
                           <td className="px-2 py-2 text-right tabular-nums">{r.visitsPerDay.avg} <span className="text-xs text-muted-foreground">({r.visitsPerDay.min}-{r.visitsPerDay.max})</span></td>
-                          <td className="px-2 py-2 text-right tabular-nums">{r.kmPerDay}</td>
+                          <td className="px-2 py-2 text-right tabular-nums">{r.kmPerDay}{r.fixedKmPerDay != null && <span className="text-xs text-muted-foreground" title="Of which from the start point and back to the end point"> ({r.fixedKmPerDay} start/end)</span>}</td>
                           <td className={`px-2 py-2 text-right tabular-nums ${r.maxHoursPerDay > scorecard.kpis.shiftHours + 0.25 ? "text-warning" : ""}`}>{r.hoursPerDay} <span className="text-xs text-muted-foreground">(max {r.maxHoursPerDay})</span></td>
                           <td className="px-3 py-2 text-right tabular-nums">{r.longHops}</td>
                         </tr>

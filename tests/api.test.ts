@@ -613,3 +613,164 @@ describe("undo on the Territory Map: the last ten lasso edits", () => {
     expect((await call("planner", "GET", "/api/outlets")).data).toHaveLength(176);
   }, 240_000);
 });
+
+describe("start and end points: one depot for the team, a rep's own, or nothing fixed", () => {
+  const km = (lat1: number, lng1: number, lat2: number, lng2: number) => {
+    const r = Math.PI / 180, dLat = (lat2 - lat1) * r, dLng = (lng2 - lng1) * r;
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(dLng / 2) ** 2;
+    return 2 * 6371 * Math.asin(Math.sqrt(a));
+  };
+  const build = async (overrides: Record<string, unknown> = {}) => {
+    const started = await call("planner", "POST", "/api/rtm/autopilot", { overrides });
+    expect(started.status).toBe(202);
+    let job: any;
+    for (let i = 0; i < 900; i++) {
+      job = (await call("planner", "GET", `/api/jobs/${started.data.jobId}`)).data;
+      if (job.status === "done" || job.status === "failed") break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return job;
+  };
+  // A depot eight kilometres north-east of the outlets.
+  const DEPOT = { lat: 33.6, lng: 36.38, label: "Main depot" };
+
+  it("asks, checks the answer, plans between the points and shows them everywhere", async () => {
+    const lines = ["Outlet Code,Outlet Name,Latitude,Longitude,VF"];
+    let seed = 23; const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
+    for (let i = 0; i < 150; i++) {
+      const c = i % 3;
+      lines.push(`E${i},Shop ${i},${(33.50 + c * 0.03 + (rnd() - 0.5) * 0.012).toFixed(6)},${(36.28 + c * 0.03 + (rnd() - 0.5) * 0.012).toFixed(6)},2`);
+    }
+    const form = new FormData();
+    form.append("file", new Blob([lines.join("\n")], { type: "text/csv" }), "depot universe.csv");
+    expect((await call("planner", "POST", "/api/upload", undefined, form)).status).toBe(200);
+
+    // Nothing fixed to begin with: the flat allowance.
+    const first = (await call("viewer", "GET", "/api/rtm/route-ends")).data;
+    expect(first.setting).toEqual({ mode: "none" });
+    expect(first.allowanceMinutes).toBe(40);
+    const plain = (await call("viewer", "GET", "/api/rtm/blueprint")).data;
+    expect(plain.workload).toMatchObject({ commuteMinutes: 40, commuteSource: "allowance" });
+
+    // A viewer cannot change it; an answer with no readable point, or a point in another country, is refused and nothing is saved.
+    expect((await call("viewer", "PUT", "/api/rtm/route-ends", { setting: { mode: "shared", shared: { start: DEPOT, end: DEPOT } } })).status).toBe(403);
+    const empty = await call("planner", "PUT", "/api/rtm/route-ends", { setting: { mode: "shared", shared: { start: null, end: null } } });
+    expect(empty.status).toBe(400);
+    const london = await call("planner", "PUT", "/api/rtm/route-ends", { setting: { mode: "shared", shared: { start: { lat: 51.5074, lng: -0.1278 }, end: null } } });
+    expect(london.status).toBe(422);
+    expect(london.data.message).toMatch(/km from the nearest outlet/);
+    expect((await call("viewer", "GET", "/api/rtm/route-ends")).data.setting).toEqual({ mode: "none" });
+
+    // Typed longitude first: turned round, and said.
+    const swapped = await call("planner", "PUT", "/api/rtm/route-ends", { setting: { mode: "shared", shared: { start: { lat: DEPOT.lng, lng: DEPOT.lat, label: "Main depot" }, end: null } } });
+    expect(swapped.status).toBe(200);
+    expect(swapped.data.setting.shared.start).toMatchObject({ lat: DEPOT.lat, lng: DEPOT.lng });
+    expect(swapped.data.warnings.join(" ")).toMatch(/turned round/);
+
+    // One depot for the team, out and back: the blueprint counts the drive.
+    const saved = await call("planner", "PUT", "/api/rtm/route-ends", { setting: { mode: "shared", shared: { start: DEPOT, end: DEPOT } } });
+    expect(saved.status).toBe(200);
+    expect(saved.data.problems).toEqual([]);
+    const bp = (await call("viewer", "GET", "/api/rtm/blueprint")).data;
+    expect(bp.workload.commuteSource).toBe("start and end points");
+    expect(bp.workload.commuteMinutes).toBeGreaterThan(40);
+    expect(bp.workload.sustainableCallsPerDay).toBeLessThanOrEqual(plain.workload.sustainableCallsPerDay);
+
+    let job = await build();
+    expect(job.status).toBe("done");
+    expect(job.result.routeEnds).toMatchObject({ mode: "shared", unfixedReps: 0, unusedListed: 0 });
+    expect(job.result.routeEnds.fixedReps).toBe(job.result.headcount.reps);
+
+    // Every rep carries the depot, and every day its two legs as driven.
+    const reps = (await call("viewer", "GET", "/api/reps")).data as any[];
+    expect(reps.every(r => r.routeEnds?.start?.label === "Main depot" && r.routeEnds.end.lat === DEPOT.lat)).toBe(true);
+    const outlets = new Map(((await call("viewer", "GET", "/api/outlets")).data as any[]).map(o => [o.id, o]));
+    const schedules = (await call("viewer", "GET", "/api/schedules")).data as any[];
+    expect(schedules.length).toBeGreaterThan(0);
+    for (const s of schedules) {
+      const order = (s.routeOrder as string[]).map(id => outlets.get(id));
+      const firstStop = order[0], last = order[order.length - 1];
+      expect(s.startKm).toBeCloseTo(km(DEPOT.lat, DEPOT.lng, firstStop.latitude, firstStop.longitude), 1);
+      expect(s.endKm).toBeCloseTo(km(last.latitude, last.longitude, DEPOT.lat, DEPOT.lng), 1);
+      // The day runs between the points: driven the other way round it would be no shorter.
+      expect(s.startKm + s.endKm).toBeLessThanOrEqual(km(DEPOT.lat, DEPOT.lng, last.latitude, last.longitude) + km(firstStop.latitude, firstStop.longitude, DEPOT.lat, DEPOT.lng) + 0.02);
+    }
+
+    // The scorecard, the calendar and the route sheets count the legs.
+    const sc = (await call("viewer", "GET", "/api/plan/scorecard")).data;
+    expect(sc.kpis.fixedEnds.reps).toBe(sc.kpis.reps);
+    expect(sc.kpis.fixedEnds.kmPerDay).toBeGreaterThan(10);
+    expect(sc.checks.find((c: any) => c.id === "ends").title).toMatch(/^Every rep's day starts and ends at the fixed points/);
+    expect(sc.perRep.every((r: any) => r.fixedKmPerDay > 10 && r.kmPerDay > r.fixedKmPerDay)).toBe(true);
+    const cal = (await call("viewer", "GET", "/api/plan/calendar")).data;
+    expect(cal.reps[0].ends.start.label).toBe("Main depot");
+    const cells = cal.reps.flatMap((r: any) => r.days);
+    expect(cells.every((d: any) => d.startKm > 0 && d.endKm > 0 && d.startMinutes > 0 && d.endMinutes > 0)).toBe(true);
+    // No flat allowance on top: calls, driving (the legs included) and the break.
+    expect(cells.every((d: any) => Math.abs(d.minutes - d.callMinutes - d.driveMinutes - 30) <= 1)).toBe(true);
+    expect(cells.every((d: any) => d.km > d.startKm + d.endKm)).toBe(true);
+    const sheet = (await call("viewer", "GET", `/api/plan/route-sheet?repId=${cal.reps[0].repId}`)).data;
+    expect(sheet.rep.ends.start.label).toBe("Main depot");
+    expect(sheet.days[0].start).toMatchObject({ name: "Main depot", latitude: DEPOT.lat });
+    expect(sheet.days[0].end.legKm).toBeCloseTo(sheet.days[0].endKm, 0);
+
+    // The journey plan has a Start row before each day's first stop and an End row after its last.
+    const XLSX = await import("xlsx");
+    let wb = XLSX.read(new Uint8Array((await call("viewer", "GET", "/api/export/pjp")).data as ArrayBuffer), { type: "array" });
+    let stops = XLSX.utils.sheet_to_json<any>(wb.Sheets["Journey Plan"]);
+    expect(stops.filter(r => r["Stop"] === "Start")).toHaveLength(sc.kpis.dayRoutes);
+    expect(stops.filter(r => r["Stop"] === "End")).toHaveLength(sc.kpis.dayRoutes);
+    expect(stops.filter(r => typeof r["Stop"] === "number")).toHaveLength(300);
+    expect(stops[0]).toMatchObject({ Stop: "Start", "Outlet name": "Start: Main depot", Latitude: DEPOT.lat });
+    expect(stops[1]["Km from previous"]).toBeGreaterThan(0);
+    const repDays = XLSX.utils.sheet_to_json<any>(wb.Sheets["Rep Days"]);
+    expect(repDays[0]["Km from start point"]).toBeGreaterThan(0);
+    expect(repDays[0]["Km"]).toBeGreaterThan(repDays[0]["Km from start point"] + repDays[0]["Km to end point"]);
+    const summary = XLSX.utils.sheet_to_json<any[]>(wb.Sheets["Summary"], { header: 1 }).map(r => r.join(" | "));
+    expect(summary.some(l => l.startsWith("Start and end of the day | Fixed for"))).toBe(true);
+    expect(summary.some(l => l.includes("Start and finish at Main depot"))).toBe(true);
+
+    // A rebuild after an edit keeps the points: delete an outlet, and its rep's days still run from the depot.
+    const victim = schedules[0].routeOrder[3];
+    expect((await call("planner", "POST", "/api/outlets/delete-many", { outletIds: [victim] })).status).toBe(200);
+    const after = ((await call("viewer", "GET", "/api/schedules")).data as any[]).filter(s => s.repId === schedules[0].repId);
+    expect(after.length).toBeGreaterThan(0);
+    expect(after.every(s => s.startKm > 0 && s.endKm > 0)).toBe(true);
+
+    // A rep's own points: one rep listed, starting at home and finishing at the last call. The rest of the team has nothing fixed.
+    const home = { lat: 33.53, lng: 36.31 };
+    const one = await call("planner", "PUT", "/api/rtm/route-ends", { setting: { mode: "perRep", bases: [{ label: "Rami", start: home, end: null, reps: 1 }] } });
+    expect(one.status).toBe(200);
+    job = await build({ reps: 2 });
+    expect(job.status).toBe("done");
+    expect(job.result.routeEnds).toMatchObject({ mode: "perRep", fixedReps: 1, unfixedReps: 1, unusedListed: 0 });
+    const twoReps = (await call("viewer", "GET", "/api/reps")).data as any[];
+    expect(twoReps).toHaveLength(2);
+    const rami = twoReps.filter(r => r.routeEnds);
+    expect(rami).toHaveLength(1);
+    expect(rami[0].routeEnds).toMatchObject({ label: "Rami", start: home, end: null });
+    const mixed = (await call("viewer", "GET", "/api/schedules")).data as any[];
+    expect(mixed.filter(s => s.repId === rami[0].id).every(s => s.startKm >= 0 && s.endKm === null)).toBe(true);
+    expect(mixed.filter(s => s.repId !== rami[0].id).every(s => s.startKm === null && s.endKm === null)).toBe(true);
+    const sc2 = (await call("viewer", "GET", "/api/plan/scorecard")).data;
+    expect(sc2.kpis.fixedEnds.reps).toBe(1);
+    expect(sc2.checks.find((c: any) => c.id === "ends").title).toMatch(/^1 of 2 reps start and end their day/);
+    // Half the allowance still stands for the way home of a day with only its start fixed.
+    const ramiDays = (await call("viewer", "GET", "/api/plan/calendar")).data.reps.find((r: any) => r.repId === rami[0].id).days;
+    expect(ramiDays.every((d: any) => d.endKm === null && Math.abs(d.minutes - d.callMinutes - d.driveMinutes - 50) <= 1)).toBe(true);
+
+    // Back to nothing fixed: the next plan is as plans always were.
+    expect((await call("planner", "PUT", "/api/rtm/route-ends", { setting: { mode: "none" } })).status).toBe(200);
+    job = await build();
+    expect(job.status).toBe("done");
+    expect(job.result.routeEnds).toMatchObject({ mode: "none", fixedReps: 0 });
+    expect(((await call("viewer", "GET", "/api/reps")).data as any[]).every(r => !r.routeEnds)).toBe(true);
+    expect(((await call("viewer", "GET", "/api/schedules")).data as any[]).every(s => s.startKm === null && s.endKm === null)).toBe(true);
+    expect((await call("viewer", "GET", "/api/plan/scorecard")).data.kpis.fixedEnds).toBeNull();
+    wb = XLSX.read(new Uint8Array((await call("viewer", "GET", "/api/export/pjp")).data as ArrayBuffer), { type: "array" });
+    stops = XLSX.utils.sheet_to_json<any>(wb.Sheets["Journey Plan"]);
+    expect(stops.every(r => typeof r["Stop"] === "number")).toBe(true);
+    expect(Object.keys(XLSX.utils.sheet_to_json<any>(wb.Sheets["Rep Days"])[0])).not.toContain("Km from start point");
+  });
+});
+

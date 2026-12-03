@@ -184,17 +184,35 @@ export interface WorkdayModel {
 export const DEFAULT_WORKDAY: WorkdayModel = { shiftMinutes: 480, breakMinutes: 30, commuteMinutes: 40, speedKmh: 25, detourFactor: 1.3, roadTimeFactor: 1.6 };
 
 /**
+ * The drive from a fixed start point to the first call and from the last
+ * call to a fixed end point, in minutes. A side that is null is not fixed:
+ * half the flat commute allowance stands in for it.
+ */
+export interface DayAccess { startMinutes: number | null; endMinutes: number | null }
+
+/**
  * Minutes a day of `calls` calls takes, given its call minutes and the
  * driving between calls: the road server's own driving time when it gave
  * one (`roadFreeFlowMinutes`), else road km at the average speed, else
- * straight-line km stretched to road km.
+ * straight-line km stretched to road km. Getting to the first call and
+ * home from the last is the flat allowance, or the real legs where the
+ * plan fixes where the day starts or ends (`access`).
+ *
+ * `drive` is all the driving the plan knows of: between calls plus the
+ * fixed legs (`access`); `between` is the part between calls.
  */
-export function dayMinutes(callMinutesTotal: number, straightKm: number, wd: WorkdayModel = DEFAULT_WORKDAY, roadKm?: number, roadFreeFlowMinutes?: number | null): { drive: number; total: number } {
+export function dayMinutes(
+  callMinutesTotal: number, straightKm: number, wd: WorkdayModel = DEFAULT_WORKDAY, roadKm?: number, roadFreeFlowMinutes?: number | null,
+  access?: DayAccess | null,
+): { drive: number; between: number; access: number; total: number } {
   const km = roadKm ?? straightKm * wd.detourFactor;
-  const drive = roadFreeFlowMinutes != null && Number.isFinite(roadFreeFlowMinutes)
+  const between = roadFreeFlowMinutes != null && Number.isFinite(roadFreeFlowMinutes)
     ? roadFreeFlowMinutes * wd.roadTimeFactor
     : (km / Math.max(1, wd.speedKmh)) * 60;
-  return { drive, total: callMinutesTotal + drive + wd.commuteMinutes + wd.breakMinutes };
+  const half = wd.commuteMinutes / 2;
+  const fixed = (access?.startMinutes ?? 0) + (access?.endMinutes ?? 0);
+  const allowance = (access?.startMinutes == null ? half : 0) + (access?.endMinutes == null ? half : 0);
+  return { drive: between + fixed, between, access: fixed, total: callMinutesTotal + between + fixed + allowance + wd.breakMinutes };
 }
 
 // ------------------------------------------------------------ local density
