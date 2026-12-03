@@ -13,7 +13,10 @@ interface SheetStop {
 interface SheetDay {
   week: number; dayOfWeek: number; date: string | null;
   calls: number; km: number; callMinutes: number; driveMinutes: number; minutes: number; stops: SheetStop[];
+  /** The rep's fixed start and end points, when the plan has them: rows of their own, before the first stop and after the last. */
+  start?: SheetPoint | null; end?: SheetPoint | null;
 }
+interface SheetPoint { name: string; latitude: number; longitude: number; legKm: number }
 interface RouteSheet {
   shiftMinutes: number; graceMinutes: number; workingDays: number[]; dated: boolean; kmBasis: "road" | "straight-line";
   rep: { id: string; name: string; code: string; territory: string };
@@ -104,6 +107,13 @@ export default function RouteSheetsPage() {
                 </tr>
               </thead>
               <tbody>
+                {d.start && (
+                  <tr className="border-b border-border/60 bg-muted/30" data-testid="sheet-start">
+                    <td className="px-3 py-1.5 text-right text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">Start</td>
+                    <td className="px-3 py-1.5 font-medium" colSpan={2}>{d.start.name}</td>
+                    <td /><td /><td /><td />
+                  </tr>
+                )}
                 {d.stops.map(s => (
                   <tr key={s.id} className="border-b border-border/60 last:border-0">
                     <td className="px-3 py-1.5 text-right tabular-nums text-muted-foreground">{s.seq}</td>
@@ -113,11 +123,20 @@ export default function RouteSheetsPage() {
                     </td>
                     <td className="px-3 py-1.5 text-muted-foreground">{s.address}</td>
                     <td className="px-3 py-1.5 text-right tabular-nums">{s.callMinutes}</td>
-                    <td className="px-3 py-1.5 text-right tabular-nums text-muted-foreground">{s.seq === 1 ? "" : s.legKm.toFixed(1)}</td>
+                    <td className="px-3 py-1.5 text-right tabular-nums text-muted-foreground">{s.seq === 1 ? (d.start ? d.start.legKm.toFixed(1) : "") : s.legKm.toFixed(1)}</td>
                     <td className="px-3 py-1.5 text-center"><span className="inline-block h-3.5 w-3.5 rounded-[3px] border border-foreground/40 align-middle" /></td>
                     <td className="px-3 py-1.5"><span className="block h-4 border-b border-dotted border-foreground/25" /></td>
                   </tr>
                 ))}
+                {d.end && (
+                  <tr className="bg-muted/30" data-testid="sheet-end">
+                    <td className="px-3 py-1.5 text-right text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">End</td>
+                    <td className="px-3 py-1.5 font-medium" colSpan={2}>{d.end.name}</td>
+                    <td />
+                    <td className="px-3 py-1.5 text-right tabular-nums text-muted-foreground">{d.end.legKm.toFixed(1)}</td>
+                    <td /><td />
+                  </tr>
+                )}
               </tbody>
             </table>
           </section>

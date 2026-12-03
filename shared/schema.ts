@@ -32,6 +32,7 @@ export const reps = pgTable("reps", {
   maxDailyVisits: integer("max_daily_visits").notNull().default(25),
   workingDaysPerWeek: integer("working_days_per_week").notNull().default(5),
   isActive: boolean("is_active").notNull().default(true),
+  routeEnds: jsonb("route_ends"), // where this rep's day starts and ends when the plan fixes it: {start, end} points (shared/route-ends.ts); null = starts at the first call, ends at the last
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -45,6 +46,10 @@ export const schedules = pgTable("schedules", {
   totalDistance: real("total_distance"),
   estimatedDuration: integer("estimated_duration"), // in minutes
   driveMinutes: real("drive_minutes"), // free-flow driving minutes between calls, from the road server; null when it gave none
+  startKm: real("start_km"), // from the rep's fixed start point to the first call, in the plan's distances; null when the start is not fixed
+  endKm: real("end_km"), // from the last call to the rep's fixed end point; null when the end is not fixed
+  startDriveMinutes: real("start_drive_minutes"), // the road server's free-flow minutes for the start leg; null when it gave none
+  endDriveMinutes: real("end_drive_minutes"), // and for the end leg
   createdAt: timestamp("created_at").defaultNow(),
 });
 

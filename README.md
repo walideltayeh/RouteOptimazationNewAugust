@@ -50,6 +50,21 @@ The dashboard opens on **RTM Studio**.
    market, the team size and the visits band are worked out again on what is
    left.
 
+   **Then where the day starts and ends.** *Where does the day start and
+   end?* has three answers. *Not fixed*: a day starts at its first call and
+   ends at its last, with 40 minutes allowed for getting there and home.
+   *One place for the team*: every rep leaves from the same depot or office.
+   *Different by rep*: a line per rep or per depot, with how many reps start
+   there; a list can be pasted straight from Excel. Each line says where the
+   day ends - back at the start point, at the last call, or at another place.
+   A point is typed as coordinates (`33.8938, 35.5018`, in most of the ways
+   people write them) or pasted as a map link that carries them. The answer
+   is saved as it is given and the blueprint follows at once: the drive from
+   the start point and back is counted in every day, so the calls a day and
+   the team size below it are worked out with it (see *Start and end points*
+   below). A point hundreds of kilometres from every outlet is refused; one
+   typed longitude-first is turned round and said so.
+
    **Then the team and the budget.** The blueprint states what full coverage
    takes - *Covering all 3,252 outlets takes 15 reps* - and asks *How many
    reps are budgeted?* Leave it empty to plan with the recommended team. A
@@ -102,6 +117,40 @@ they survive a restart, and they belong to the plan they were made on: once
 the plan is rebuilt, a new file is uploaded, or the same reps are changed
 another way (a duplicate held out, say), the steps are dropped instead of
 being restored over something they no longer fit.
+
+**Start and end points.** Where the plan fixes them, a day is a route
+*between* them (`server/route-ends.ts`, `server/route-order.ts`):
+
+- *Stop order.* The day's stops are ordered with the drive from the start
+  point to the first stop and from the last stop to the end point counted in,
+  so a day begins on the side of its area the rep arrives from and finishes
+  on the side they leave by; a round trip from a depot becomes a loop. Those
+  two legs are the way to work, not hops between calls, so the hop limit
+  does not apply to them.
+- *Day length.* The flat 40-minute allowance is replaced, side by side, by
+  the real drive: town speed for the first five kilometres, open road beyond,
+  or the road server's own time when one is in use. A day with only its
+  start fixed keeps half the allowance for the way home.
+- *Calls a day and team size.* A day far from its start point holds fewer
+  calls. The blueprint adds up the days the market takes from the points -
+  each visit counted as the share of a day it uses where it lies - so the
+  visits band and the team size follow the real drive; when days are
+  balanced by working time, territories and days far from the start point
+  get fewer outlets. With a list of bases, each base takes only the work its
+  reps can do; what is left over is served from the next base.
+- *Who gets which territory.* Territories are cut for the outlets first.
+  With a list, each listed rep is then seated at the territory that keeps the
+  whole team's daily drive shortest. A team larger than the list leaves the
+  other reps unfixed; a list longer than the team leaves its worst-placed
+  seats empty.
+- *Where it shows.* The scorecard counts the legs in kilometres and hours,
+  says how much of an average day they are, and warns when that is a fifth
+  of the shift or more. The month calendar, the route sheets (a *Start* row
+  before the first stop and an *End* row after the last), the journey-plan
+  workbook and the Rep Map show them, and every later rebuild - a lasso edit,
+  a move, *Reoptimize* - keeps routing between the same points.
+- *On a budget.* The coverage plan prices every area with the drive from the
+  start points and back, so a short budget stays near them.
 
 **Coverage on a budget.** When the budget holds fewer reps than the market
 needs, stretching them over everything gives days nobody can work. The app
@@ -290,6 +339,7 @@ kilometre.
 | `POST /api/reps/reassign-outlets` | Move outlets to another rep + auto-rework affected schedules |
 | `POST /api/outlets/:id/move-to-route` | Put one outlet on a chosen day route and pin it there |
 | `GET /api/schedules`, `/api/reps`, `/api/outlets`, `/api/plan-settings` | Current plan data |
+| `GET /api/rtm/route-ends`, `PUT /api/rtm/route-ends` | Where the days start and end, for the next build. Body: `{setting: {mode: "none" \| "shared" \| "perRep", shared: {start, end, label}, bases: [{label, start, end, reps}]}}` with points as `{lat, lng}`; `422` when a point cannot be right for the outlets loaded |
 | `GET /api/export/territories`, `/api/export/schedules` | Excel exports |
 | `GET /api/users`, `POST /api/users`, `PATCH /api/users/:id` | Accounts (admin only) |
 

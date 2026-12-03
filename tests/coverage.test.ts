@@ -198,6 +198,45 @@ describe("coverage on a budget", () => {
   });
 });
 
+describe("coverage on a budget, from fixed start points", () => {
+  // Two towns alike in every way, 58 km apart. Based in either, a rep earns the same.
+  const outlets = [...town("a", A.lat, A.lng, 300), ...town("b", B.lat, B.lng, 300)];
+  const places = [place("Alpha", A.lat, A.lng, 150000), place("Beta", B.lat, B.lng, 150000)];
+  const population = [...crowd(A.lat, A.lng, 150000), ...crowd(B.lat, B.lng, 150000)];
+  // Every day starts and ends at a depot in Alpha: minutes a day, by where the day is worked.
+  const km = (lat: number, lng: number) => Math.hypot((lat - A.lat) * 111, (lng - A.lng) * 96);
+  const fromAlpha = (lat: number, lng: number) => 2 * (km(lat, lng) * 1.3 / 50) * 60 + 10;
+  const fixed = { dayAccess: fromAlpha, fixedPoints: [{ lat: A.lat, lng: A.lng, label: "Alpha depot" }] };
+
+  it("prices every area with the drive from the start point and back", () => {
+    const base = planCoverage({ outlets, places, population, budgetReps: 1, cycleDays: 24 });
+    const p = planCoverage({ outlets, places, population, budgetReps: 1, cycleDays: 24, ...fixed });
+    expect(base.fixedEnds).toBe(false);
+    expect(p.fixedEnds).toBe(true);
+    expect(p.notes.join(" ")).toMatch(/drive from your start points/);
+    const alpha = p.areas.filter(a => a.city === "Alpha"), beta = p.areas.filter(a => a.city === "Beta");
+    // Beta is three hours of driving a day from the depot: a far smaller share of the day is selling there.
+    expect(Math.min(...alpha.map(a => a.sellingShare))).toBeGreaterThan(Math.max(...beta.map(a => a.sellingShare)) + 0.2);
+    expect(beta.every(a => a.awayKm > 50 && a.workedFrom === "Alpha depot")).toBe(true);
+    expect(alpha.every(a => a.awayKm === 0 && a.workedFrom === null)).toBe(true);
+    // The whole market takes more reps from one depot than with a rep based in each town.
+    expect(p.all.reps).toBeGreaterThan(base.all.reps + 0.3);
+  });
+
+  it("keeps a short budget near the start point", () => {
+    const p = planCoverage({ outlets, places, population, budgetReps: 1, cycleDays: 24, ...fixed });
+    expect(p.mode).toBe("prioritise");
+    const chosen = p.areas.filter(a => a.selected);
+    expect(chosen.length).toBeGreaterThan(0);
+    expect(chosen.every(a => a.city === "Alpha")).toBe(true);
+    // The same budget from a depot in Beta covers Beta instead.
+    const kmB = (lat: number, lng: number) => Math.hypot((lat - B.lat) * 111, (lng - B.lng) * 96);
+    const q = planCoverage({ outlets, places, population, budgetReps: 1, cycleDays: 24, dayAccess: (lat, lng) => 2 * (kmB(lat, lng) * 1.3 / 50) * 60 + 10, fixedPoints: [{ lat: B.lat, lng: B.lng }] });
+    expect(q.areas.filter(a => a.selected).every(a => a.city === "Beta")).toBe(true);
+    expect(q.areas.find(a => a.city === "Alpha")!.workedFrom).toBe("the start point");
+  });
+});
+
 describe("the places and population on file", () => {
   it("knows the towns of a market and how many people live in them", () => {
     const places = placesNear(33.80, 35.45, 33.95, 35.60, 5);

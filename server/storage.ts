@@ -299,6 +299,7 @@ export class MemStorage implements IStorage {
             totalDistance: null,
             estimatedDuration: null,
             driveMinutes: null,
+            startKm: null, endKm: null, startDriveMinutes: null, endDriveMinutes: null,
           });
         }
       }
@@ -335,7 +336,8 @@ export class MemStorage implements IStorage {
       minDailyVisits: insertRep.minDailyVisits || 15,
       maxDailyVisits: insertRep.maxDailyVisits || 25,
       workingDaysPerWeek: insertRep.workingDaysPerWeek || 5,
-      isActive: insertRep.isActive !== undefined ? insertRep.isActive : true
+      isActive: insertRep.isActive !== undefined ? insertRep.isActive : true,
+      routeEnds: insertRep.routeEnds ?? null,
     };
     this.reps.set(id, rep);
     return rep;
@@ -376,6 +378,10 @@ export class MemStorage implements IStorage {
       totalDistance: insertSchedule.totalDistance || null,
       estimatedDuration: insertSchedule.estimatedDuration || null,
       driveMinutes: insertSchedule.driveMinutes ?? null,
+      startKm: insertSchedule.startKm ?? null,
+      endKm: insertSchedule.endKm ?? null,
+      startDriveMinutes: insertSchedule.startDriveMinutes ?? null,
+      endDriveMinutes: insertSchedule.endDriveMinutes ?? null,
     };
     this.schedules.set(id, schedule);
     return schedule;

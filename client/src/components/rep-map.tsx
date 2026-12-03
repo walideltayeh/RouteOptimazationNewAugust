@@ -29,6 +29,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Badge } from "@/components/ui/badge";
 import RouteOrderEditor from "@/components/route-order-editor";
 import type { Rep, Outlet, Schedule, RoleHierarchy, RoleSchedule } from "@shared/schema";
+import type { RepEnds } from "@shared/route-ends";
 
 const MAPBOX_TOKEN = import.meta.env.VITE_MAPBOX_TOKEN || import.meta.env.VITE_MAPBOX_PUBLIC_KEY;
 if (MAPBOX_TOKEN && MAPBOX_TOKEN !== 'demo_token' && !MAPBOX_TOKEN.includes('your_') && MAPBOX_TOKEN.length > 10) {
@@ -474,7 +475,8 @@ function RepMapView() {
     Object.values(repDayOutlets).forEach(repData => {
       Object.values(repData.daySchedules).forEach(dayData => {
         totalOutlets += dayData.outlets.length;
-        if (dayData.schedule.totalDistance) totalDistance += dayData.schedule.totalDistance;
+        // With the drive from the rep's fixed start point and back to the end point, when the plan has them.
+        if (dayData.schedule.totalDistance) totalDistance += dayData.schedule.totalDistance + (dayData.schedule.startKm ?? 0) + (dayData.schedule.endKm ?? 0);
         if (dayData.schedule.estimatedDuration) totalDuration += dayData.schedule.estimatedDuration;
       });
     });
@@ -1301,6 +1303,7 @@ function RepMapView() {
   // feature it was given.
   const POINTS_SRC = 'rep-points';
   const ROUTES_SRC = 'rep-routes';
+  const ENDS_SRC = 'rep-ends';
   const layersReadyRef = useRef(false);
 
   useEffect(() => {
@@ -1320,9 +1323,18 @@ function RepMapView() {
       lat: number; lng: number; view: 'universe' | 'schedule';
     };
     const points: GeoJSON.Feature<GeoJSON.Point, PointProps>[] = [];
-    const routes: GeoJSON.Feature<GeoJSON.LineString, { color: string; dashed: boolean }>[] = [];
+    // `dashed: 'leg'` is the drive from a rep's fixed start point to the first stop, or from the last stop to the fixed end point.
+    const routes: GeoJSON.Feature<GeoJSON.LineString, { color: string; dashed: boolean | 'leg' }>[] = [];
     const bounds = new mapboxgl.LngLatBounds();
     let any = false;
+    // The fixed points themselves, each once however many routes use it.
+    const endPoints = new Map<string, { lat: number; lng: number; name: string; start: boolean; end: boolean; reps: Set<string> }>();
+    const noteEnd = (p: { lat: number; lng: number; label?: string }, fallback: string | undefined, kind: 'start' | 'end', repName: string) => {
+      const key = `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`;
+      const e = endPoints.get(key) ?? { lat: p.lat, lng: p.lng, name: p.label || fallback || '', start: false, end: false, reps: new Set<string>() };
+      e[kind] = true; e.reps.add(repName);
+      endPoints.set(key, e);
+    };
 
     if (viewMode === 'universe' && universeViewData) {
       for (const [zoneName, zoneData] of Object.entries(universeViewData.zoneGroups)) {
@@ -1364,12 +1376,45 @@ function RepMapView() {
               properties: { color: dayData.color, dashed: !(dayData.week === 1 || dayData.week === 3) },
             });
           }
+          // A rep with a fixed start or end point: the drive out to the first stop and back from the last.
+          const fixed = repData.rep.routeEnds as RepEnds | null | undefined;
+          const role = (dayData.schedule as { _role?: string })._role ?? 'rep';
+          if (fixed && (fixed.start || fixed.end) && role === 'rep' && dayData.outlets.length > 0) {
+            const order = ((dayData.schedule.routeOrder as string[] | null) ?? []).map(id => dayData.outlets.find(o => o.id === id)).filter((o): o is typeof dayData.outlets[number] => !!o);
+            const stops = order.length > 0 ? order : dayData.outlets;
+            const first = stops[0], last = stops[stops.length - 1];
+            if (fixed.start) {
+              routes.push({ type: 'Feature', geometry: { type: 'LineString', coordinates: [[fixed.start.lng, fixed.start.lat], [first.longitude, first.latitude]] }, properties: { color: dayData.color, dashed: 'leg' } });
+              noteEnd(fixed.start, fixed.label, 'start', repData.rep.name);
+            }
+            if (fixed.end) {
+              routes.push({ type: 'Feature', geometry: { type: 'LineString', coordinates: [[last.longitude, last.latitude], [fixed.end.lng, fixed.end.lat]] }, properties: { color: dayData.color, dashed: 'leg' } });
+              noteEnd(fixed.end, fixed.label, 'end', repData.rep.name);
+            }
+          }
         }
       }
     }
 
     const pointData: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: points };
     const routeData: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: routes };
+    const endData: GeoJSON.FeatureCollection = {
+      type: 'FeatureCollection',
+      features: Array.from(endPoints.values()).map(e => ({
+        type: 'Feature' as const, geometry: { type: 'Point' as const, coordinates: [e.lng, e.lat] },
+        properties: {
+          mark: e.start && e.end ? 'S·E' : e.start ? 'S' : 'E',
+          title: `${e.start && e.end ? 'Start and end of the day' : e.start ? 'Start of the day' : 'End of the day'}${e.name ? `: ${e.name}` : ''}`,
+          reps: Array.from(e.reps).join(', '),
+        },
+      })),
+    };
+    // A fixed point near the routes is brought into view; one far away is left off screen so the stops stay readable.
+    if (any) {
+      const c = bounds.getCenter(), ne = bounds.getNorthEast();
+      const reach = Math.max(0.1, 2 * Math.hypot(ne.lng - c.lng, ne.lat - c.lat));
+      endPoints.forEach(e => { if (Math.hypot(e.lng - c.lng, e.lat - c.lat) <= reach) bounds.extend([e.lng, e.lat]); });
+    }
     const vfPaint = ['match', ['get', 'vf'], 1, VF_COLORS[1], 2, VF_COLORS[2], 3, VF_COLORS[3], 4, VF_COLORS[4], VF_COLORS[1]] as any;
     const colorPaint = colorBy === 'vf' ? vfPaint : (['get', 'color'] as any);
 
@@ -1384,6 +1429,31 @@ function RepMapView() {
         id: 'rep-routes-dashed', type: 'line', source: ROUTES_SRC, filter: ['==', ['get', 'dashed'], true],
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: { 'line-color': ['get', 'color'], 'line-width': 3, 'line-opacity': 0.6, 'line-dasharray': [2, 2] },
+      });
+      m.addLayer({
+        id: 'rep-routes-legs', type: 'line', source: ROUTES_SRC, filter: ['==', ['get', 'dashed'], 'leg'],
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: { 'line-color': ['get', 'color'], 'line-width': 2, 'line-opacity': 0.45, 'line-dasharray': [0.6, 2.2] },
+      });
+      m.addSource(ENDS_SRC, { type: 'geojson', data: endData });
+      m.addLayer({
+        id: 'rep-ends', type: 'circle', source: ENDS_SRC,
+        paint: { 'circle-radius': 13, 'circle-color': '#111827', 'circle-stroke-width': 2.5, 'circle-stroke-color': '#ffffff' },
+      });
+      m.addLayer({
+        id: 'rep-ends-labels', type: 'symbol', source: ENDS_SRC,
+        layout: { 'text-field': ['get', 'mark'], 'text-size': 10, 'text-font': ['DIN Pro Bold', 'Arial Unicode MS Bold'], 'text-allow-overlap': true },
+        paint: { 'text-color': '#ffffff' },
+      });
+      m.on('click', 'rep-ends', e => {
+        const f = e.features?.[0];
+        if (!f) return;
+        const at = (f.geometry as GeoJSON.Point).coordinates;
+        const box = document.createElement('div');
+        const title = document.createElement('strong'); title.textContent = String(f.properties?.title ?? '');
+        const who = document.createElement('div'); who.textContent = String(f.properties?.reps ?? '');
+        box.append(title, who);
+        new mapboxgl.Popup({ offset: 15 }).setLngLat([at[0], at[1]]).setDOMContent(box).addTo(m);
       });
       m.addSource(POINTS_SRC, { type: 'geojson', data: pointData });
       m.addLayer({
@@ -1437,6 +1507,7 @@ function RepMapView() {
     } else {
       (m.getSource(POINTS_SRC) as mapboxgl.GeoJSONSource).setData(pointData);
       (m.getSource(ROUTES_SRC) as mapboxgl.GeoJSONSource).setData(routeData);
+      (m.getSource(ENDS_SRC) as mapboxgl.GeoJSONSource | undefined)?.setData(endData);
       m.setPaintProperty('rep-circles', 'circle-color', colorPaint);
     }
 
@@ -2106,6 +2177,9 @@ function RepMapView() {
                         {' · '}{dayData.outlets.length} outlets
                         {dayData.schedule.totalDistance && (
                           <> · <span className="font-semibold">{dayData.schedule.totalDistance.toFixed(1)} km</span></>
+                        )}
+                        {(dayData.schedule.startKm != null || dayData.schedule.endKm != null) && (
+                          <span className="text-muted-foreground" title="The drive from the start point to the first stop and from the last stop to the end point"> + {((dayData.schedule.startKm ?? 0) + (dayData.schedule.endKm ?? 0)).toFixed(1)} km start/end</span>
                         )}
                       </span>
                       <Button

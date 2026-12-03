@@ -45,9 +45,11 @@ export interface RelieveInput<T extends Stop> {
   /**
    * Minutes of a day with these call minutes and this much driving between
    * calls. The stop order is passed when the day is being measured for real,
-   * so a road server's driving times can be used; estimates pass km only.
+   * so a road server's driving times can be used; estimates pass km only,
+   * with the route the day is like (`like`: the day as it stands, before one
+   * outlet joins or leaves it), for whatever depends on where the day lies.
    */
-  dayMinutes: (callMinutes: number, km: number, tour?: T[]) => number;
+  dayMinutes: (callMinutes: number, km: number, tour?: T[], like?: T[]) => number;
   /** The engine's own stop ordering, so a move is judged on the route that will be driven. */
   order: (stops: T[]) => T[];
   shiftMinutes: number;
@@ -224,14 +226,14 @@ export function relieveOverloadedDays<T extends Stop>(inp: RelieveInput<T>, grac
       for (const c of give) {
         const i = c.tour.indexOf(o), prev = c.tour[i - 1], next = c.tour[i + 1];
         const saved = (prev ? inp.dist(prev, o) : 0) + (next ? inp.dist(o, next) : 0) - (prev && next ? inp.dist(prev, next) : 0);
-        const after = c.tour.length > 1 ? inp.dayMinutes(c.call - call, Math.max(0, c.km - saved)) : 0;
+        const after = c.tour.length > 1 ? inp.dayMinutes(c.call - call, Math.max(0, c.km - saved), undefined, c.tour) : 0;
         gain += cost(c, c.minutes, c.tour.length) - cost(c, after, c.tour.length - 1);
       }
       let reach = 0;
       for (const c of recv) {
         let add = Math.min(inp.dist(o, c.tour[0]), inp.dist(c.tour[c.tour.length - 1], o));
         for (let i = 1; i < c.tour.length; i++) add = Math.min(add, inp.dist(c.tour[i - 1], o) + inp.dist(o, c.tour[i]) - inp.dist(c.tour[i - 1], c.tour[i]));
-        gain += cost(c, c.minutes, c.tour.length) - cost(c, inp.dayMinutes(c.call + call, c.km + add), c.tour.length + 1);
+        gain += cost(c, c.minutes, c.tour.length) - cost(c, inp.dayMinutes(c.call + call, c.km + add, undefined, c.tour), c.tour.length + 1);
         let near = Infinity;
         for (const x of c.tour) near = Math.min(near, inp.dist(o, x));
         reach = Math.max(reach, near / Math.max(0.03, c.tour.length > 1 ? c.km / (c.tour.length - 1) : near));

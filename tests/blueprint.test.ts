@@ -37,3 +37,51 @@ describe("blueprint: the last plan's settings", () => {
     expect(buildBlueprint({ outlets: city, saved }).setup).toEqual(cityBand);
   });
 });
+
+describe("blueprint: fixed start and end points", () => {
+  const city = market(400, 0.15);
+  const plain = buildBlueprint({ outlets: city });
+
+  it("allows the flat commute when nothing is fixed", () => {
+    expect(plain.workload).toMatchObject({ commuteMinutes: 40, commuteSource: "allowance" });
+    expect(plain.checks.some(c => c.id === "commute")).toBe(false);
+  });
+
+  it("is the same plan when the drive from the points equals the allowance", () => {
+    const same = buildBlueprint({ outlets: city, access: () => 40 });
+    expect(same.workload).toMatchObject({ commuteMinutes: 40, commuteSource: "start and end points" });
+    expect(same.setup).toEqual(plain.setup);
+    expect(same.headcount.reps).toBe(plain.headcount.reps);
+  });
+
+  it("fits fewer calls into a day and adds reps when the start point is a long drive away", () => {
+    // A market large enough for the team size to move: 1,600 outlets, five or six reps as it stands.
+    const large = market(1600, 0.15);
+    const plain = buildBlueprint({ outlets: large });
+    const far = buildBlueprint({ outlets: large, access: () => 160 });
+    expect(far.workload.commuteMinutes).toBe(160);
+    expect(far.workload.sustainableCallsPerDay).toBeLessThan(plain.workload.sustainableCallsPerDay);
+    expect(far.setup.maxVisitsPerDay).toBeLessThan(plain.setup.maxVisitsPerDay);
+    expect(far.headcount.reps).toBeGreaterThan(plain.headcount.reps);
+    expect(far.workload.dayHoursAtBand).toBeLessThanOrEqual(8);
+    const check = far.checks.find(c => c.id === "commute")!;
+    expect(check.status).toBe("warn");
+    expect(check.title).toMatch(/takes about 2\.7 hours of each 8-hour day/);
+    // A nearer start point gives that time back.
+    const near = buildBlueprint({ outlets: large, access: () => 10 });
+    expect(near.workload.sustainableCallsPerDay).toBeGreaterThan(plain.workload.sustainableCallsPerDay);
+    expect(near.checks.some(c => c.id === "commute")).toBe(false);
+  });
+
+  it("counts the far side of the market by the days it takes, not by its share of the visits", () => {
+    // Half the outlets at the depot's door, half 200 minutes of driving a day away. A day out there
+    // holds 250 minutes of work against 440 at the door, so it takes most of the days: the average
+    // day has more than the 105 minutes a plain average of the outlets would say.
+    const half = city.length / 2;
+    const split = buildBlueprint({ outlets: city, access: o => (Number(o.id.slice(1)) < half ? 10 : 200) });
+    expect(split.workload.commuteMinutes).toBeGreaterThan(125);
+    expect(split.workload.commuteMinutes).toBeLessThan(140);
+    // Work per visit now differs by place, so days are balanced by working time.
+    expect(split.setup.balanceBy).toBe("time");
+  });
+});

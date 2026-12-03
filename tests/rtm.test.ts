@@ -83,6 +83,33 @@ describe("scorecard", () => {
   const clean = [cell("r1", 1, 1, a1), cell("r1", 1, 2, a2), cell("r2", 1, 1, b1), cell("r2", 1, 2, b2)];
   const base = { outlets, reps: [{ id: "r1", name: "Rep 1" }, { id: "r2", name: "Rep 2" }], band: { min: 20, max: 30 }, maxHopKm: 4, callTimeIsReal: true };
 
+  it("counts the drive from a fixed start point and back in the day and says so", () => {
+    const plain = scorePlan({ ...base, schedules: clean });
+    expect(plain.kpis.fixedEnds).toBeNull();
+    expect(plain.checks.some(c => c.id === "ends")).toBe(false);
+    expect(plain.perRep.every(r => r.fixedKmPerDay === null)).toBe(true);
+    // Rep 1 starts and ends every day at a depot 6 km out, 14 minutes each way; Rep 2 has no fixed point.
+    const fixed = { startKm: 6, endKm: 6, access: { startMinutes: 14, endMinutes: 14 } };
+    const withDepot = clean.map(c => (c.repId === "r1" ? { ...c, fixed } : c));
+    const s = scorePlan({ ...base, schedules: withDepot });
+    expect(s.kpis.fixedEnds).toEqual({ reps: 1, kmPerDay: 12, minutesPerDay: 28, longestKm: 12 });
+    const r1 = s.perRep.find(r => r.repId === "r1")!, was = plain.perRep.find(r => r.repId === "r1")!;
+    expect(r1.fixedKmPerDay).toBe(12);
+    expect(r1.kmPerDay).toBeCloseTo(was.kmPerDay + 12, 1);
+    // 28 minutes of real driving in place of the 40-minute allowance.
+    expect(r1.hoursPerDay).toBeCloseTo(was.hoursPerDay - 0.2, 1);
+    expect(s.perRep.find(r => r.repId === "r2")).toEqual(plain.perRep.find(r => r.repId === "r2"));
+    const check = s.checks.find(c => c.id === "ends")!;
+    expect(check.status).toBe("pass");
+    expect(check.title).toBe("1 of 2 reps start and end their day at the fixed points: 12 km and 28 minutes of an average day are the drive out and back.");
+    // A depot two hours' driving a day away is flagged.
+    const far = scorePlan({ ...base, schedules: clean.map(c => ({ ...c, fixed: { startKm: 45, endKm: 45, access: { startMinutes: 60, endMinutes: 60 } } })) });
+    const heavy = far.checks.find(c => c.id === "ends")!;
+    expect(heavy.status).toBe("warn");
+    expect(heavy.title).toMatch(/^Every rep's day starts and ends at the fixed points: 90 km and 120 minutes/);
+    expect(heavy.detail).toMatch(/25% of the shift/);
+  });
+
   it("grades a clean, balanced, fully covered plan an A", () => {
     const s = scorePlan({ ...base, schedules: clean });
     expect(s.kpis.coveragePct).toBe(100);

@@ -7,17 +7,23 @@
  */
 import * as XLSX from "xlsx";
 import { haversineKm } from "./road-distance";
-import { callMinutesFor, dayMinutes, DEFAULT_WORKDAY } from "./rtm";
+import { callMinutesFor, dayMinutes, DEFAULT_WORKDAY, type DayAccess } from "./rtm";
 import type { Scorecard } from "./scorecard";
+import { describeEnds, type RepEnds } from "@shared/route-ends";
 
 export interface PjpOutlet {
   id: string; name: string; code?: string | null; channel?: string | null; latitude: number; longitude: number;
   visitFrequency: number; timePerVisit?: number | null; territory?: string | null; heldOutReason?: string | null; geoStatus?: string | null; repId?: string | null;
 }
-export interface PjpCell { repId: string; week: number; dayOfWeek: number; outletIds: string[]; routeOrder?: string[] | null; totalDistance?: number | null; driveMinutes?: number | null }
+export interface PjpCell {
+  repId: string; week: number; dayOfWeek: number; outletIds: string[]; routeOrder?: string[] | null; totalDistance?: number | null; driveMinutes?: number | null;
+  /** The drive from the rep's fixed start point to the first stop and from the last to the fixed end point, when the plan has such points. */
+  fixed?: { startKm: number | null; endKm: number | null; access: DayAccess } | null;
+}
 export interface PjpInputs {
   outlets: PjpOutlet[];
-  reps: { id: string; name: string; code?: string | null }[];
+  /** `ends`: where the rep's day starts and ends, when the plan fixes it. */
+  reps: { id: string; name: string; code?: string | null; ends?: RepEnds | null }[];
   schedules: PjpCell[];
   scorecard: Scorecard | null;
   /** The calendar date (YYYY-MM-DD) of a cell, or '' when it falls before the plan starts. */
@@ -73,23 +79,37 @@ export function buildPjpWorkbook(inp: PjpInputs): Buffer {
   const stopRows: (string | number | null)[][] = [];
   const repDayRows: (string | number | null)[][] = [];
   const stopsByRep = new Map<string, (string | number | null)[][]>();
+  let anyFixed = false;
   for (const c of cells) {
     const rep = repById.get(c.repId);
     const order = (c.routeOrder && c.routeOrder.length ? c.routeOrder : c.outletIds).map(id => byId.get(id)).filter(Boolean) as PjpOutlet[];
     let prev: PjpOutlet | null = null, km = 0, callMin = 0;
+    const push = (row: (string | number | null)[]) => {
+      stopRows.push(row);
+      const list = stopsByRep.get(c.repId) ?? []; list.push(row); stopsByRep.set(c.repId, list);
+    };
+    // A fixed start or end point is a row of its own, so the sheet reads as the day is driven.
+    const ends = order.length > 0 ? rep?.ends ?? null : null;
+    const fixed = order.length > 0 ? c.fixed ?? null : null;
+    const pointRow = (what: "Start" | "End", p: NonNullable<RepEnds["start"]>, legKm: number | null) =>
+      [rep?.name ?? c.repId, c.date || "", DAY[c.dayOfWeek] ?? "", c.week, what, "", `${what}: ${p.label || ends?.label || `${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}`}`, "", null, null, legKm, p.lat, p.lng, mapLink(p.lat, p.lng)];
+    if (ends?.start) push(pointRow("Start", ends.start, null));
     order.forEach((o, i) => {
       const leg = prev ? haversineKm(prev.latitude, prev.longitude, o.latitude, o.longitude) : 0;
       km += leg;
       const call = callMinutesFor(o, 15, true);
       callMin += call;
-      const row = [rep?.name ?? c.repId, c.date || "", DAY[c.dayOfWeek] ?? "", c.week, i + 1, o.code ?? "", o.name, o.channel ?? "", o.visitFrequency, call, prev ? r1(leg) : null, o.latitude, o.longitude, mapLink(o.latitude, o.longitude)];
-      stopRows.push(row);
-      const list = stopsByRep.get(c.repId) ?? []; list.push(row); stopsByRep.set(c.repId, list);
+      const fromStart = i === 0 && ends?.start && fixed?.startKm != null ? r1(fixed.startKm) : null;
+      push([rep?.name ?? c.repId, c.date || "", DAY[c.dayOfWeek] ?? "", c.week, i + 1, o.code ?? "", o.name, o.channel ?? "", o.visitFrequency, call, prev ? r1(leg) : fromStart, o.latitude, o.longitude, mapLink(o.latitude, o.longitude)]);
       prev = o;
     });
-    const driveKm = inp.roadKm && c.totalDistance != null ? c.totalDistance : km;
-    const t = dayMinutes(callMin, km, DEFAULT_WORKDAY, inp.roadKm && c.totalDistance != null ? c.totalDistance : undefined, inp.roadKm ? c.driveMinutes : undefined);
-    repDayRows.push([rep?.name ?? c.repId, c.date || "", DAY[c.dayOfWeek] ?? "", c.week, order.length, r1(driveKm), r1(callMin / 60), r1(t.drive / 60), r1(t.total / 60)]);
+    if (ends?.end) push(pointRow("End", ends.end, fixed?.endKm != null ? r1(fixed.endKm) : null));
+    const fixedKm = (fixed?.startKm ?? 0) + (fixed?.endKm ?? 0);
+    if (fixed) anyFixed = true;
+    const driveKm = (inp.roadKm && c.totalDistance != null ? c.totalDistance : km) + fixedKm;
+    const t = dayMinutes(callMin, km, DEFAULT_WORKDAY, inp.roadKm && c.totalDistance != null ? c.totalDistance : undefined, inp.roadKm ? c.driveMinutes : undefined, fixed?.access);
+    repDayRows.push([rep?.name ?? c.repId, c.date || "", DAY[c.dayOfWeek] ?? "", c.week, order.length, r1(driveKm), r1(callMin / 60), r1(t.drive / 60), r1(t.total / 60),
+      fixed?.startKm != null ? r1(fixed.startKm) : null, fixed?.endKm != null ? r1(fixed.endKm) : null]);
   }
 
   // ---- summary
@@ -107,15 +127,20 @@ export function buildPjpWorkbook(inp: PjpInputs): Buffer {
       ["Visits a day", `${k.visitsPerDay.avg} (from ${k.visitsPerDay.min} to ${k.visitsPerDay.max})`], ["Km a day", `${k.kmPerDay} (${k.kmBasis})`],
       ["Km a month, all reps", k.kmPerMonth], ["Average workday", `${k.workdayHours} h (longest ${k.maxWorkdayHours} h of a ${k.shiftHours}-hour shift)`],
       ["Route overlap", `${k.routeOverlapPct}%`], ["Territory overlap", `${k.territoryOverlapPct}%`], ["Rep balance", `within ${k.repBalancePct}%`],
-      ["Balanced by", k.balanceBy === "time" ? "working time" : "visit count"], []);
+      ["Balanced by", k.balanceBy === "time" ? "working time" : "visit count"],
+      ...(k.fixedEnds ? [["Start and end of the day", `Fixed for ${k.fixedEnds.reps} of ${k.reps} reps: ${k.fixedEnds.kmPerDay} km and ${k.fixedEnds.minutesPerDay} minutes of an average day are the drive from the start point and back to the end point (included above)`]] : []),
+      []);
     summary.push(["Checks before roll-out"]);
     for (const c of sc.checks) summary.push([c.status === "pass" ? "OK" : c.status === "warn" ? "Review" : "Fix", c.title + (c.detail ? ` ${c.detail}` : "")]);
-    summary.push([], ["Rep", "Outlets", "Visits a month", "Visits a day", "Km a day", "Hours a day", "Longest day (h)", "Long drives"]);
-    for (const r of sc.perRep) summary.push([r.name, r.outlets, r.monthlyVisits, r.visitsPerDay.avg, r.kmPerDay, r.hoursPerDay, r.maxHoursPerDay, r.longHops]);
+    const withEnds = inp.reps.some(r => r.ends && (r.ends.start || r.ends.end));
+    summary.push([], ["Rep", "Outlets", "Visits a month", "Visits a day", "Km a day", "Hours a day", "Longest day (h)", "Long drives", ...(withEnds ? ["Start and end of the day"] : [])]);
+    for (const r of sc.perRep) summary.push([r.name, r.outlets, r.monthlyVisits, r.visitsPerDay.avg, r.kmPerDay, r.hoursPerDay, r.maxHoursPerDay, r.longHops, ...(withEnds ? [describeEnds(repById.get(r.repId)?.ends)] : [])]);
   }
-  XLSX.utils.book_append_sheet(wb, sheet(summary, [24, 60, 14, 12, 10, 12, 14, 12]), sheetName("Summary", used));
+  XLSX.utils.book_append_sheet(wb, sheet(summary, [24, 60, 14, 12, 10, 12, 14, 12, 48]), sheetName("Summary", used));
   XLSX.utils.book_append_sheet(wb, sheet([stopHeader, ...stopRows], [14, 11, 11, 6, 6, 12, 32, 16, 8, 8, 10, 11, 11, 6], { col: 13, fromRow: 1 }), sheetName("Journey Plan", used));
-  XLSX.utils.book_append_sheet(wb, sheet([["Rep", "Date", "Weekday", "Week", "Visits", "Km", "Call hours", "Driving hours", "Workday hours"], ...repDayRows], [14, 11, 11, 6, 7, 7, 10, 12, 13]), sheetName("Rep Days", used));
+  // The two leg columns appear only in a plan that has fixed points.
+  const repDayHeader = ["Rep", "Date", "Weekday", "Week", "Visits", "Km", "Call hours", "Driving hours", "Workday hours", ...(anyFixed ? ["Km from start point", "Km to end point"] : [])];
+  XLSX.utils.book_append_sheet(wb, sheet([repDayHeader, ...repDayRows.map(r => (anyFixed ? r : r.slice(0, 9)))], [14, 11, 11, 6, 7, 7, 10, 12, 13, 12, 12]), sheetName("Rep Days", used));
 
   // ---- one sheet per rep (up to 60; beyond that the Journey Plan sheet filters by rep)
   const repsInOrder = inp.reps.filter(r => stopsByRep.has(r.id)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));

@@ -5,7 +5,7 @@
  * optimizer attaches it to every run and the dashboard shows it as is.
  */
 import { haversineKm } from "./road-distance";
-import { callMinutesFor, dayMinutes, DEFAULT_WORKDAY, type WorkdayModel } from "./rtm";
+import { callMinutesFor, dayMinutes, DEFAULT_WORKDAY, type WorkdayModel, type DayAccess } from "./rtm";
 
 export interface ScoreOutlet {
   id: string; name: string; latitude: number; longitude: number;
@@ -17,6 +17,12 @@ export interface ScoreCell {
   outletIds: string[]; routeOrder?: string[] | null; totalDistance?: number | null;
   /** Free-flow driving minutes between the calls, from the road server. */
   driveMinutes?: number | null;
+  /**
+   * The drive from the rep's fixed start point to the first call and from
+   * the last call to the fixed end point, when the plan has such points:
+   * kilometres on the same basis as the day's own, and minutes.
+   */
+  fixed?: { startKm: number | null; endKm: number | null; access: DayAccess } | null;
 }
 export interface ScoreInputs {
   outlets: ScoreOutlet[];
@@ -39,6 +45,8 @@ export interface RepScore {
   visitsPerDay: { min: number; avg: number; max: number };
   kmPerMonth: number; kmPerDay: number; hoursPerDay: number; maxHoursPerDay: number;
   longHops: number; overlapPct: number;
+  /** Of kmPerDay, the drive from the fixed start point and back to the fixed end point; null when the rep has neither. */
+  fixedKmPerDay: number | null;
 }
 export interface Scorecard {
   grade: "A" | "B" | "C" | "D";
@@ -60,6 +68,12 @@ export interface Scorecard {
     /** Share of days within 12% of the median workday. */
     evenDaysPct: number;
     balanceBy: "visits" | "time";
+    /**
+     * Fixed start and end points: how many reps have them, and what the
+     * drive out and back is on an average day of theirs. The kilometres and
+     * driving hours above include it. Null when no rep has a fixed point.
+     */
+    fixedEnds: { reps: number; kmPerDay: number; minutesPerDay: number; longestKm: number } | null;
   };
   checks: ScoreCheck[];
   perRep: RepScore[];
@@ -167,8 +181,11 @@ export function scorePlan(inp: ScoreInputs): Scorecard {
     const straight = legs.reduce((a, b) => a + b, 0);
     const roadKm = inp.roadKm && c.totalDistance != null ? c.totalDistance : undefined;
     const callMin = order.reduce((s, o) => s + callMinutesFor(o, 15, inp.callTimeIsReal !== false), 0);
-    const t = dayMinutes(callMin, straight, wd, roadKm, inp.roadKm ? c.driveMinutes : undefined);
-    return { cell: c, visits: c.outletIds.length, legs, km: roadKm ?? straight, drive: t.drive, total: t.total, callMin, timed: inp.roadKm === true && c.driveMinutes != null };
+    const fixed = order.length > 0 ? c.fixed ?? null : null;
+    const fixedKm = (fixed?.startKm ?? 0) + (fixed?.endKm ?? 0);
+    const t = dayMinutes(callMin, straight, wd, roadKm, inp.roadKm ? c.driveMinutes : undefined, fixed?.access);
+    return { cell: c, visits: c.outletIds.length, legs, km: (roadKm ?? straight) + fixedKm, drive: t.drive, total: t.total, callMin,
+      timed: inp.roadKm === true && c.driveMinutes != null, fixed: !!fixed, fixedKm, fixedMinutes: t.access };
   });
   const visits = days.map(d => d.visits);
   const inBand = days.filter(d => d.visits >= inp.band.min && d.visits <= inp.band.max).length;
@@ -241,6 +258,7 @@ export function scorePlan(inp: ScoreInputs): Scorecard {
       hoursPerDay: r1(avg(ds.map(d => d.total)) / 60), maxHoursPerDay: r1(Math.max(...ds.map(d => d.total)) / 60),
       longHops: own.reduce((s, r) => s + (inp.maxHopKm > 0 ? r.legs.filter(l => l > inp.maxHopKm).length : 0), 0),
       overlapPct: pct(repOverlap.get(id) ?? 0),
+      fixedKmPerDay: ds.some(d => d.fixed) ? r1(ds.reduce((s, d) => s + d.fixedKm, 0) / Math.max(1, ds.length)) : null,
     };
   }).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   // Balance in the unit the plan was balanced in: hours of work when days
@@ -251,6 +269,7 @@ export function scorePlan(inp: ScoreInputs): Scorecard {
   const meanLoad = avg(loads);
   const balance = loads.length > 1 && meanLoad > 0 ? (Math.max(...loads) - Math.min(...loads)) / meanLoad : 0;
 
+  const fixedDays = days.filter(d => d.fixed);
   const kpis: Scorecard["kpis"] = {
     reps: repIds.length, dayRoutes: days.length, distinctRoutes: routes.length,
     outlets: inp.outlets.length, planned: plannedCount, heldForReview: held, unplanned, excluded,
@@ -268,6 +287,11 @@ export function scorePlan(inp: ScoreInputs): Scorecard {
     driveTimeBasis: days.length > 0 && days.every(d => d.timed || d.legs.length === 0) && days.some(d => d.timed) ? "road-time" : "average-speed",
     evenDaysPct: pct(days.length ? even / days.length : 0),
     balanceBy: byTime ? "time" : "visits",
+    fixedEnds: fixedDays.length > 0 ? {
+      reps: new Set(fixedDays.map(d => d.cell.repId)).size,
+      kmPerDay: r1(avg(fixedDays.map(d => d.fixedKm))), minutesPerDay: Math.round(avg(fixedDays.map(d => d.fixedMinutes))),
+      longestKm: r1(Math.max(...fixedDays.map(d => d.fixedKm))),
+    } : null,
   };
 
   // Points out of 100.
@@ -311,8 +335,19 @@ export function scorePlan(inp: ScoreInputs): Scorecard {
       ? { id: "hops", status: "pass", title: `Every drive over ${inp.maxHopKm} km is the only way to the next village.`, detail: `${routesWithLong} of ${routes.length} routes cross such a gap; the longest is ${kpis.longestHopKm} km.` }
       : { id: "hops", status: longShare <= 0.1 ? "warn" : "fail", title: `${routesWithAvoidable} of ${routes.length} routes have a drive over ${inp.maxHopKm} km that a better order or cut would avoid.`, detail: `${routesWithLong} routes cross a gap over ${inp.maxHopKm} km in all; the longest is ${kpis.longestHopKm} km.` });
   checks.push(overloaded === 0
-    ? { id: "workday", status: "pass", title: `Every day fits a ${kpis.shiftHours}-hour shift.`, detail: `An average day is ${kpis.callHoursPerDay} h of calls and ${kpis.drivingHoursPerDay} h of driving${kpis.driveTimeBasis === "road-time" ? ", on the road server's driving times" : ""}.` }
+    ? { id: "workday", status: "pass", title: `Every day fits a ${kpis.shiftHours}-hour shift.`, detail: `An average day is ${kpis.callHoursPerDay} h of calls and ${kpis.drivingHoursPerDay} h of driving${kpis.fixedEnds ? ", the drive from the start point and back included" : ""}${kpis.driveTimeBasis === "road-time" ? ", on the road server's driving times" : ""}.` }
     : { id: "workday", status: overloadShare <= 0.05 ? "warn" : "fail", title: `${overloaded} day${overloaded === 1 ? " runs" : "s run"} over the ${kpis.shiftHours}-hour shift.`, detail: `The longest is ${kpis.maxWorkdayHours} h. Shorter calls, fewer visits a day, or one more rep would fix it.` });
+  // Where the days start and end, when the plan fixes it: said plainly, and
+  // flagged when the drive out and back eats a fifth of the shift or more.
+  if (kpis.fixedEnds) {
+    const f = kpis.fixedEnds, heavy = f.minutesPerDay >= 0.2 * shift;
+    const who = f.reps === kpis.reps ? "Every rep's day starts and ends" : `${f.reps} of ${kpis.reps} reps start and end their day`;
+    checks.push({ id: "ends", status: heavy ? "warn" : "pass",
+      title: `${who} at the fixed points: ${f.kmPerDay} km and ${f.minutesPerDay} minutes of an average day are the drive out and back.`,
+      detail: heavy
+        ? `That is ${Math.round((f.minutesPerDay / shift) * 100)}% of the shift on the road before the first call and after the last; the longest such drive is ${f.longestKm} km. A start point nearer the territory, or a rep based there, would turn it into selling time.`
+        : `It is counted in every day's length and kilometres. The longest is ${f.longestKm} km.` });
+  }
 
   const summary = `${kpis.reps} rep${kpis.reps === 1 ? "" : "s"}, ${fmt(plannedCount)} outlets, ${kpis.visitsPerDay.avg} visits and ${kpis.kmPerDay} km a day.`;
   const toReview = checks.filter(c => c.status !== "pass").length;
