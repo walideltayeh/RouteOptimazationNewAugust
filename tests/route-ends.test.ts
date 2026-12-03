@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { parsePoint, parseBaseRows, cleanRouteEnds, describeEnds, repsNamed, samePoint, formatPoint, type RouteEndsSetting } from "../shared/route-ends";
-import { legMinutes, accessFromLegs, accessMinutesFor, accessMinutesAt, accessByOutlet, assignMinCost, assignEnds, checkRouteEnds, anchorsOf } from "../server/route-ends";
+import { legMinutes, accessFromLegs, accessMinutesFor, accessByOutlet, assignMinCost, assignEnds, checkRouteEnds, anchorsOf } from "../server/route-ends";
 import { dayMinutes, DEFAULT_WORKDAY } from "../server/rtm";
 
 const BEIRUT = { lat: 33.8938, lng: 35.5018 };
@@ -158,22 +158,13 @@ describe("what the drive from a fixed point costs", () => {
 
   it("is the flat allowance when nothing is fixed, the real drive from the points when they are", () => {
     const wd = DEFAULT_WORKDAY;
-    expect(accessMinutesAt({ mode: "none" }, 33.9, 35.5)).toBe(wd.commuteMinutes);
     expect(accessMinutesFor(null, 33.9, 35.5)).toBe(wd.commuteMinutes);
-    const shared: RouteEndsSetting = { mode: "shared", shared: { start: BEIRUT, end: BEIRUT } };
+    const depot = { start: BEIRUT, end: BEIRUT };
     // At the depot's door the drive is nothing; in Tripoli, 65 km away, it is hours.
-    expect(accessMinutesAt(shared, BEIRUT.lat, BEIRUT.lng)).toBeLessThan(1);
-    expect(accessMinutesAt(shared, TRIPOLI.lat, TRIPOLI.lng)).toBeGreaterThan(150);
+    expect(accessMinutesFor(depot, BEIRUT.lat, BEIRUT.lng)).toBeLessThan(1);
+    expect(accessMinutesFor(depot, TRIPOLI.lat, TRIPOLI.lng)).toBeGreaterThan(150);
     // A start only: the real drive out, half the allowance back.
-    const startOnly: RouteEndsSetting = { mode: "shared", shared: { start: BEIRUT, end: null } };
-    expect(accessMinutesAt(startOnly, BEIRUT.lat, BEIRUT.lng)).toBeCloseTo(wd.commuteMinutes / 2, 0);
-    // A list: the base that serves the spot best.
-    const list: RouteEndsSetting = { mode: "perRep", bases: [{ start: BEIRUT, end: BEIRUT, reps: 2 }, { start: TRIPOLI, end: TRIPOLI, reps: 1 }] };
-    expect(accessMinutesAt(list, TRIPOLI.lat, TRIPOLI.lng)).toBeLessThan(1);
-    // Halfway between, far from both: with reps the list does not name, one of those does it at the allowance.
-    const mid = { lat: 34.16, lng: 35.67 };
-    expect(accessMinutesAt(list, mid.lat, mid.lng)).toBeGreaterThan(wd.commuteMinutes);
-    expect(accessMinutesAt(list, mid.lat, mid.lng, wd, true)).toBe(wd.commuteMinutes);
+    expect(accessMinutesFor({ start: BEIRUT, end: null }, BEIRUT.lat, BEIRUT.lng)).toBeCloseTo(wd.commuteMinutes / 2, 0);
   });
 });
 

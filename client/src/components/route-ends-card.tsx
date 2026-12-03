@@ -125,9 +125,10 @@ function EndsFields({ row, onChange, disabled, withReps, onRemove, testid }: {
 /**
  * Where the reps' days start and end, asked before the plan is built:
  * nothing fixed, one place for the whole team, or a place per rep or depot.
- * The answer is saved as it is given and the blueprint follows it at once:
- * the drive from the start point and back is counted in every day, so calls
- * a day and the team size are worked out with it.
+ * The answer is saved as it is given. It changes one thing in the plan: each
+ * day's stops are driven from the start point to the end point, and that
+ * drive is counted in the day's hours and kilometres. The team size, the
+ * territories and which outlet falls on which day stay as with nothing fixed.
  */
 export default function RouteEndsCard({ canEdit, teamSize, commute, onPending }: {
   canEdit: boolean;
@@ -325,7 +326,7 @@ export default function RouteEndsCard({ canEdit, teamSize, commute, onPending }:
       {mode !== "none" && draftKey === savedKey && problems.length === 0 && commute?.fromPoints && (
         <p className="mt-3 rounded-lg border border-primary/15 bg-primary/[0.04] px-3 py-2 text-sm leading-relaxed" data-testid="rtm-route-ends-effect">
           From {mode === "shared" ? "this place" : "these places"}, getting to the first call and back takes about <strong>{commute.minutes} minutes</strong> of an average day
-          {view ? ` (${view.allowanceMinutes} are allowed when nothing is fixed)` : ""}. It is counted in every day, so the calls a day and the team size below are worked out with it.
+          {view ? ` (the plan allows ${view.allowanceMinutes})` : ""}. The plan itself does not change: the same team, the same territories and the same outlets on the same days as with nothing fixed. Each day's route is driven from the start point to the end point, and that drive is counted in the day's hours and kilometres.
         </p>
       )}
     </div>

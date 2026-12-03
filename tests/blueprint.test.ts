@@ -38,50 +38,51 @@ describe("blueprint: the last plan's settings", () => {
   });
 });
 
-describe("blueprint: fixed start and end points", () => {
+describe("blueprint: fixed start and end points change nothing in the plan", () => {
   const city = market(400, 0.15);
-  const plain = buildBlueprint({ outlets: city });
+  // A market large enough for a team size to move if anything were sized on the drive: 1,600 outlets.
+  const large = market(1600, 0.15);
+  const plain = buildBlueprint({ outlets: large });
+  const samePlan = (bp: ReturnType<typeof buildBlueprint>, as: ReturnType<typeof buildBlueprint>) => {
+    expect(bp.setup).toEqual(as.setup);
+    expect(bp.headcount).toEqual(as.headcount);
+    expect(bp.body).toEqual(as.body);
+    expect({ ...bp.workload, driveFromPoints: null }).toEqual({ ...as.workload, driveFromPoints: null });
+  };
 
-  it("allows the flat commute when nothing is fixed", () => {
-    expect(plain.workload).toMatchObject({ commuteMinutes: 40, commuteSource: "allowance" });
+  it("allows the flat commute and names no drive when nothing is fixed", () => {
+    expect(plain.workload).toMatchObject({ commuteMinutes: 40, driveFromPoints: null });
     expect(plain.checks.some(c => c.id === "commute")).toBe(false);
   });
 
-  it("is the same plan when the drive from the points equals the allowance", () => {
-    const same = buildBlueprint({ outlets: city, access: () => 40 });
-    expect(same.workload).toMatchObject({ commuteMinutes: 40, commuteSource: "start and end points" });
-    expect(same.setup).toEqual(plain.setup);
-    expect(same.headcount.reps).toBe(plain.headcount.reps);
-  });
-
-  it("fits fewer calls into a day and adds reps when the start point is a long drive away", () => {
-    // A market large enough for the team size to move: 1,600 outlets, five or six reps as it stands.
-    const large = market(1600, 0.15);
-    const plain = buildBlueprint({ outlets: large });
-    const far = buildBlueprint({ outlets: large, access: () => 160 });
-    expect(far.workload.commuteMinutes).toBe(160);
-    expect(far.workload.sustainableCallsPerDay).toBeLessThan(plain.workload.sustainableCallsPerDay);
-    expect(far.setup.maxVisitsPerDay).toBeLessThan(plain.setup.maxVisitsPerDay);
-    expect(far.headcount.reps).toBeGreaterThan(plain.headcount.reps);
-    expect(far.workload.dayHoursAtBand).toBeLessThanOrEqual(8);
-    const check = far.checks.find(c => c.id === "commute")!;
-    expect(check.status).toBe("warn");
-    expect(check.title).toMatch(/takes about 2\.7 hours of each 8-hour day/);
-    // A nearer start point gives that time back.
-    const near = buildBlueprint({ outlets: large, access: () => 10 });
-    expect(near.workload.sustainableCallsPerDay).toBeGreaterThan(plain.workload.sustainableCallsPerDay);
-    expect(near.checks.some(c => c.id === "commute")).toBe(false);
-  });
-
-  it("counts the far side of the market by the days it takes, not by its share of the visits", () => {
-    // Half the outlets at the depot's door, half 200 minutes of driving a day away. A day out there
-    // holds 250 minutes of work against 440 at the door, so it takes most of the days: the average
-    // day has more than the 105 minutes a plain average of the outlets would say.
+  it("recommends the same team, band and balancing however far the points are", () => {
+    for (const minutes of [0, 10, 40, 160, 300]) {
+      const bp = buildBlueprint({ outlets: large, access: () => minutes });
+      samePlan(bp, plain);
+      expect(bp.workload.driveFromPoints).toBe(minutes);
+    }
+    // And with a drive that differs from one side of the market to the other.
     const half = city.length / 2;
     const split = buildBlueprint({ outlets: city, access: o => (Number(o.id.slice(1)) < half ? 10 : 200) });
-    expect(split.workload.commuteMinutes).toBeGreaterThan(125);
-    expect(split.workload.commuteMinutes).toBeLessThan(140);
-    // Work per visit now differs by place, so days are balanced by working time.
-    expect(split.setup.balanceBy).toBe("time");
+    samePlan(split, buildBlueprint({ outlets: city }));
+    // Every outlet is the same work here, so the average day's drive is the plain average of the two sides.
+    expect(split.workload.driveFromPoints).toBeGreaterThan(100);
+    expect(split.workload.driveFromPoints).toBeLessThan(110);
+  });
+
+  it("says what a long drive does to the day, and stays quiet about a short one", () => {
+    const far = buildBlueprint({ outlets: large, access: () => 160 });
+    const check = far.checks.find(c => c.id === "commute")!;
+    expect(check.status).toBe("warn");
+    expect(check.title).toMatch(/takes about 160 minutes of an average day; the plan allows 40/);
+    expect(check.detail).toMatch(/planned exactly as with nothing fixed/);
+    expect(check.detail).toMatch(/about 120 minutes longer/);
+    // The team that would absorb it is offered as advice, not applied.
+    const offered = Number(/; (\d+) reps would bring it back inside/.exec(check.detail!)?.[1]);
+    expect(offered).toBeGreaterThan(plain.headcount.reps);
+    expect(far.headcount.reps).toBe(plain.headcount.reps);
+    for (const minutes of [10, 40, 55]) {
+      expect(buildBlueprint({ outlets: large, access: () => minutes }).checks.some(c => c.id === "commute")).toBe(false);
+    }
   });
 });

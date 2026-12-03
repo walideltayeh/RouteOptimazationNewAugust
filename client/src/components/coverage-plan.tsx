@@ -13,7 +13,7 @@ export interface CoverageTotals { areas: number; outlets: number; visits: number
 export interface CoveragePlanView {
   key: string; budgetReps: number; mode: "all" | "prioritise"; basis: "population" | "value" | "density";
   populationSource: "grid" | "towns" | "none"; cycleDays: number; minimumReps: number; hoursPerDayIfAll: number;
-  all: CoverageTotals; covered: CoverageTotals; fixedEnds?: boolean; team: { city: string; reps: number }[]; areas: CoverageAreaView[]; cities: { name: string; note: string | null }[]; notes: string[];
+  all: CoverageTotals; covered: CoverageTotals; team: { city: string; reps: number }[]; areas: CoverageAreaView[]; cities: { name: string; note: string | null }[]; notes: string[];
 }
 
 const fmt = (n: number) => n.toLocaleString("en-US");
@@ -141,7 +141,7 @@ export default function CoveragePlan({ plan, picked, onPick, canEdit }: {
 
       {plan.team.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 text-sm" data-testid="coverage-team">
-          <span className="text-muted-foreground">{plan.fixedEnds ? "Where the reps work:" : "Where the reps are based:"}</span>
+          <span className="text-muted-foreground">Where the reps are based:</span>
           {plan.team.map(t => (
             <span key={t.city} className="rounded-md border bg-card px-2 py-0.5 shadow-xs"><strong className="tabular-nums">{t.reps}</strong> in {t.city}</span>
           ))}

@@ -45,8 +45,9 @@ export interface BlueprintInputs {
   /**
    * When the plan fixes where the reps' days start or end: the minutes a day
    * spent getting to the first call and back from the last, for a day worked
-   * at this outlet (server/route-ends.ts). It replaces the flat commute
-   * allowance, so calls a day and the team size follow the real drive.
+   * at this outlet (server/route-ends.ts). It is reported, never planned on:
+   * the team size, the visits band and how days are balanced come out
+   * exactly as with nothing fixed.
    */
   access?: ((o: BlueprintOutlet) => number) | null;
 }
@@ -61,8 +62,10 @@ export interface Blueprint {
   call: { avgMinutes: number; source: "file" | "channel" | "assumed" | "mixed" };
   workload: {
     callMinutes: number; travelMinutesPerCall: number; sustainableCallsPerDay: number; dayHoursAtBand: number; shiftHours: number;
-    /** Minutes a day for getting to the first call and back: the flat allowance, or the average drive from the fixed start and end points. */
-    commuteMinutes: number; commuteSource: "allowance" | "start and end points";
+    /** Minutes a day the plan allows for getting to the first call and back. */
+    commuteMinutes: number;
+    /** With fixed start and end points: the drive an average day has from them and back. Told to the planner; the plan is not sized on it. */
+    driveFromPoints: number | null;
   };
   setup: {
     workingDays: number[]; weekLabel: string; weekSource: "your last plan" | "usual for the country" | "default" | "your choice";
@@ -118,18 +121,7 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   const hopCap = 6;
   const travelKm = nn.length ? nn.reduce((s, d) => s + Math.min(d, hopCap), 0) / nn.length : 0.5;
   const travelMin = (travelKm * wd.detourFactor / wd.speedKmh) * 60;
-  // Getting to the first call and back: the flat allowance, or with fixed
-  // start and end points the drive an average DAY has from them. A day far
-  // from the start point holds fewer calls, so the far side of the market
-  // takes more days than its share of the visits: each visit is counted as
-  // the share of a day it uses there, and the days are added up.
-  const accessMin = inp.access && monthlyVisits > 0 ? pts.map(o => Math.max(0, inp.access!(o))) : null;
-  const workOf = (o: BlueprintOutlet, i: number) => (o.visitFrequency || 1) * (callMinutesFor(o, 15, true) + (Math.min(nn[i] ?? 0, hopCap) * wd.detourFactor / wd.speedKmh) * 60);
-  const dayAt = (i: number) => Math.max(60, wd.shiftMinutes - wd.breakMinutes - (accessMin ? accessMin[i] : wd.commuteMinutes));
-  const commute = accessMin
-    ? wd.shiftMinutes - wd.breakMinutes - pts.reduce((s, o, i) => s + workOf(o, i), 0) / Math.max(1e-9, pts.reduce((s, o, i) => s + workOf(o, i) / dayAt(i), 0))
-    : wd.commuteMinutes;
-  const productive = Math.max(60, wd.shiftMinutes - wd.breakMinutes - commute);
+  const productive = wd.shiftMinutes - wd.breakMinutes - wd.commuteMinutes;
   const sustainable = Math.max(4, Math.floor(productive / Math.max(1, callMin + travelMin)));
 
   // Setup: what the user chose last time wins, unless that plan was for another country.
@@ -155,9 +147,7 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   // matter: a 30-minute supermarket next to an 8-minute kiosk, or villages
   // whose next call is several kilometres away. Spread measured as the
   // visit-weighted coefficient of variation of call + travel minutes.
-  // A place a long drive from the start point leaves less of the day, so each call there uses more of it.
-  const perVisit = pts.map((o, i) => (callMinutesFor(o, 15, true) + (Math.min(nn[i] ?? 0, hopCap) * wd.detourFactor / wd.speedKmh) * 60)
-    * (accessMin ? productive / dayAt(i) : 1));
+  const perVisit = pts.map((o, i) => callMinutesFor(o, 15, true) + (Math.min(nn[i] ?? 0, hopCap) * wd.detourFactor / wd.speedKmh) * 60);
   const wSum = pts.reduce((s, o) => s + (o.visitFrequency || 1), 0) || 1;
   const wMean = pts.reduce((s, o, i) => s + (o.visitFrequency || 1) * perVisit[i], 0) / wSum;
   const wVar = pts.reduce((s, o, i) => s + (o.visitFrequency || 1) * (perVisit[i] - wMean) ** 2, 0) / wSum;
@@ -173,7 +163,7 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   // Then against the shift: a team size whose average day would run past
   // 95% of the shift gets one more rep, if one more still fits the band.
   // Visits alone put Lebanon at 8 reps and 7.8-hour days; 9 is 7.0 hours.
-  const hoursAt = (k: number) => ((monthlyVisits / (k * (cycleWorkingDays || workingDays.length * 4))) * (callMin + travelMin) + commute + wd.breakMinutes) / 60;
+  const hoursAt = (k: number) => ((monthlyVisits / (k * (cycleWorkingDays || workingDays.length * 4))) * (callMin + travelMin) + wd.commuteMinutes + wd.breakMinutes) / 60;
   while (hoursAt(headcount.reps) > 0.95 * wd.shiftMinutes / 60) {
     const next = headcount.options.find(o => o.reps === headcount.reps + 1) ?? null;
     const perDayNext = monthlyVisits / ((headcount.reps + 1) * (cycleWorkingDays || workingDays.length * 4));
@@ -206,9 +196,32 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   const dups = Array.from(seen.values()).reduce((s, n) => s + (n > 1 ? n - 1 : 0), 0);
   if (dups > 0) checks.push({ id: "duplicates", status: "warn", title: `${fmt(dups)} likely duplicate${dups === 1 ? "" : "s"}: same name on the same spot.`, detail: "Remove them above before you build, or keep them if they are different shops." });
   if (!headcount.fits) checks.push({ id: "band", status: "warn", title: `No team size fits ${band[0]}-${band[1]} visits a day exactly.`, detail: headcount.reason });
-  if (accessMin && commute >= 0.2 * wd.shiftMinutes) checks.push({ id: "commute", status: "warn",
-    title: `From the start and end points, getting to the first call and back takes about ${(commute / 60).toFixed(1)} hours of each ${wd.shiftMinutes / 60}-hour day.`,
-    detail: "Days hold fewer calls for it and the team is sized to match. A start point nearer the outlets, or reps based in the far areas, would give that time back." });
+
+  // Fixed start and end points do not change any of the above: the same
+  // team, the same band, the same days. What they do change is the drive at
+  // the two ends of each day, and that is said here so nobody is surprised
+  // by it on the scorecard. A day's drive is the drive of where that day is
+  // worked, and days follow the work, so the average is weighted by work.
+  let driveFromPoints: number | null = null;
+  if (inp.access && monthlyVisits > 0) {
+    const work = pts.map((o, i) => (o.visitFrequency || 1) * perVisit[i]);
+    const total = work.reduce((s, w) => s + w, 0);
+    driveFromPoints = total > 0 ? pts.reduce((s, o, i) => s + work[i] * Math.max(0, inp.access!(o)), 0) / total : wd.commuteMinutes;
+    const extra = driveFromPoints - wd.commuteMinutes;
+    if (extra >= 20) {
+      const shiftHours = wd.shiftMinutes / 60;
+      const withDrive = (k: number) => hoursAt(k) + extra / 60;
+      let enough = 0;
+      if (withDrive(headcount.reps) > shiftHours) {
+        for (let k = headcount.reps + 1; k <= headcount.reps * 3 && !enough; k++) if (withDrive(k) <= 0.95 * shiftHours) enough = k;
+      }
+      checks.push({ id: "commute", status: "warn",
+        title: `From the start and end points, getting to the first call and back takes about ${Math.round(driveFromPoints)} minutes of an average day; the plan allows ${wd.commuteMinutes}.`,
+        detail: `The team, the territories and the days are planned exactly as with nothing fixed, so days will run about ${Math.round(extra)} minutes longer where the drive is long.`
+          + (enough ? ` With ${headcount.reps} reps the average day comes to ${withDrive(headcount.reps).toFixed(1)} hours of the ${shiftHours}-hour shift; ${enough} reps would bring it back inside.` : "")
+          + " A start point nearer the outlets, or reps based in the far areas, gives that time back." });
+    }
+  }
 
   const body: Record<string, unknown> = {
     workingDays, workingDaysPerWeek: workingDays.length,
@@ -223,7 +236,7 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
     channels: Array.from(chCount.entries()).sort((a, b) => b[1] - a[1]).map(([key, count]) => ({ key, label: CHANNEL_LABELS[key], count, callMinutes: CHANNEL_CALL_MINUTES[key] })),
     call: { avgMinutes: Math.round(callMin * 10) / 10, source: callSource },
     workload: { callMinutes: Math.round(callMin * 10) / 10, travelMinutesPerCall: Math.round(travelMin * 10) / 10, sustainableCallsPerDay: sustainable, dayHoursAtBand: Math.round(dayHours * 10) / 10, shiftHours: wd.shiftMinutes / 60,
-      commuteMinutes: Math.round(commute), commuteSource: accessMin ? "start and end points" : "allowance" },
+      commuteMinutes: wd.commuteMinutes, driveFromPoints: driveFromPoints == null ? null : Math.round(driveFromPoints) },
     setup: { workingDays, weekLabel: weekLabel(workingDays), weekSource, cycleMode, cycleWorkingDays, planMonth: saved?.planMonth, monthEdges: saved?.monthEdges, minVisitsPerDay: band[0], maxVisitsPerDay: band[1], bandSource, maxHopKm, distanceMode, balanceBy, balanceReason },
     headcount, checks, body,
   };

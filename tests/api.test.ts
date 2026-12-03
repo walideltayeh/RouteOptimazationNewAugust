@@ -633,6 +633,16 @@ describe("start and end points: one depot for the team, a rep's own, or nothing 
   };
   // A depot eight kilometres north-east of the outlets.
   const DEPOT = { lat: 33.6, lng: 36.38, label: "Main depot" };
+  /** Who visits what, and when: each rep's outlets and each day's outlets, whatever the reps are called and whatever order a day is driven in. */
+  const planOf = async () => {
+    const schedules = (await call("viewer", "GET", "/api/schedules")).data as any[];
+    const byRep = new Map<string, Set<string>>();
+    for (const s of schedules) { const set = byRep.get(s.repId) ?? new Set<string>(); for (const id of s.outletIds as string[]) set.add(id); byRep.set(s.repId, set); }
+    return {
+      territories: Array.from(byRep.values()).map(set => Array.from(set).sort().join(",")).sort(),
+      days: schedules.map(s => `${s.week}:${s.dayOfWeek}:${[...(s.outletIds as string[])].sort().join(",")}`).sort(),
+    };
+  };
 
   it("asks, checks the answer, plans between the points and shows them everywhere", async () => {
     const lines = ["Outlet Code,Outlet Name,Latitude,Longitude,VF"];
@@ -650,7 +660,14 @@ describe("start and end points: one depot for the team, a rep's own, or nothing 
     expect(first.setting).toEqual({ mode: "none" });
     expect(first.allowanceMinutes).toBe(40);
     const plain = (await call("viewer", "GET", "/api/rtm/blueprint")).data;
-    expect(plain.workload).toMatchObject({ commuteMinutes: 40, commuteSource: "allowance" });
+    expect(plain.workload).toMatchObject({ commuteMinutes: 40, driveFromPoints: null });
+    // The plan as it is built with nothing fixed, and what one rep's budget would cover: the yardstick for everything below.
+    let job = await build();
+    expect(job.status).toBe("done");
+    const plainPlan = await planOf();
+    const plainReps = job.result.headcount.reps;
+    expect(plainPlan.territories).toHaveLength(plainReps);
+    const plainBudget = (await call("viewer", "GET", "/api/rtm/coverage?reps=1")).data.plan;
 
     // A viewer cannot change it; an answer with no readable point, or a point in another country, is refused and nothing is saved.
     expect((await call("viewer", "PUT", "/api/rtm/route-ends", { setting: { mode: "shared", shared: { start: DEPOT, end: DEPOT } } })).status).toBe(403);
@@ -667,19 +684,26 @@ describe("start and end points: one depot for the team, a rep's own, or nothing 
     expect(swapped.data.setting.shared.start).toMatchObject({ lat: DEPOT.lat, lng: DEPOT.lng });
     expect(swapped.data.warnings.join(" ")).toMatch(/turned round/);
 
-    // One depot for the team, out and back: the blueprint counts the drive.
+    // One depot for the team, out and back. The blueprint says what the drive comes to and changes nothing else:
+    // the same team, the same band, the same balancing, and the same areas for a short budget.
     const saved = await call("planner", "PUT", "/api/rtm/route-ends", { setting: { mode: "shared", shared: { start: DEPOT, end: DEPOT } } });
     expect(saved.status).toBe(200);
     expect(saved.data.problems).toEqual([]);
     const bp = (await call("viewer", "GET", "/api/rtm/blueprint")).data;
-    expect(bp.workload.commuteSource).toBe("start and end points");
-    expect(bp.workload.commuteMinutes).toBeGreaterThan(40);
-    expect(bp.workload.sustainableCallsPerDay).toBeLessThanOrEqual(plain.workload.sustainableCallsPerDay);
+    expect(bp.workload.driveFromPoints).toBeGreaterThan(40);
+    expect({ ...bp.workload, driveFromPoints: null }).toEqual(plain.workload);
+    expect(bp.setup).toEqual(plain.setup);
+    expect(bp.headcount).toEqual(plain.headcount);
+    expect(bp.body).toEqual(plain.body);
+    expect((await call("viewer", "GET", "/api/rtm/coverage?reps=1")).data.plan).toEqual(plainBudget);
 
-    let job = await build();
+    job = await build();
     expect(job.status).toBe("done");
     expect(job.result.routeEnds).toMatchObject({ mode: "shared", unfixedReps: 0, unusedListed: 0 });
     expect(job.result.routeEnds.fixedReps).toBe(job.result.headcount.reps);
+    // The plan is the one built with nothing fixed: the same team, every outlet with the same rep and on the same days.
+    expect(job.result.headcount.reps).toBe(plainReps);
+    expect(await planOf()).toEqual(plainPlan);
 
     // Every rep carries the depot, and every day its two legs as driven.
     const reps = (await call("viewer", "GET", "/api/reps")).data as any[];
@@ -736,6 +760,8 @@ describe("start and end points: one depot for the team, a rep's own, or nothing 
     const after = ((await call("viewer", "GET", "/api/schedules")).data as any[]).filter(s => s.repId === schedules[0].repId);
     expect(after.length).toBeGreaterThan(0);
     expect(after.every(s => s.startKm > 0 && s.endKm > 0)).toBe(true);
+    // Put it back for the comparisons that follow.
+    expect((await call("planner", "POST", "/api/edits/undo", {})).status).toBe(200);
 
     // A rep's own points: one rep listed, starting at home and finishing at the last call. The rest of the team has nothing fixed.
     const home = { lat: 33.53, lng: 36.31 };
@@ -744,6 +770,7 @@ describe("start and end points: one depot for the team, a rep's own, or nothing 
     job = await build({ reps: 2 });
     expect(job.status).toBe("done");
     expect(job.result.routeEnds).toMatchObject({ mode: "perRep", fixedReps: 1, unfixedReps: 1, unusedListed: 0 });
+    const twoRepPlan = await planOf();
     const twoReps = (await call("viewer", "GET", "/api/reps")).data as any[];
     expect(twoReps).toHaveLength(2);
     const rami = twoReps.filter(r => r.routeEnds);
@@ -759,10 +786,15 @@ describe("start and end points: one depot for the team, a rep's own, or nothing 
     const ramiDays = (await call("viewer", "GET", "/api/plan/calendar")).data.reps.find((r: any) => r.repId === rami[0].id).days;
     expect(ramiDays.every((d: any) => d.endKm === null && Math.abs(d.minutes - d.callMinutes - d.driveMinutes - 50) <= 1)).toBe(true);
 
-    // Back to nothing fixed: the next plan is as plans always were.
+    // Back to nothing fixed: a team of two is split exactly as it was with one rep's home fixed,
     expect((await call("planner", "PUT", "/api/rtm/route-ends", { setting: { mode: "none" } })).status).toBe(200);
+    job = await build({ reps: 2 });
+    expect(job.status).toBe("done");
+    expect(await planOf()).toEqual(twoRepPlan);
+    // and the next plan is as plans always were.
     job = await build();
     expect(job.status).toBe("done");
+    expect(await planOf()).toEqual(plainPlan);
     expect(job.result.routeEnds).toMatchObject({ mode: "none", fixedReps: 0 });
     expect(((await call("viewer", "GET", "/api/reps")).data as any[]).every(r => !r.routeEnds)).toBe(true);
     expect(((await call("viewer", "GET", "/api/schedules")).data as any[]).every(s => s.startKm === null && s.endKm === null)).toBe(true);
