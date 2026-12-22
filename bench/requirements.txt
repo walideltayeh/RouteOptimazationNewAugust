@@ -2,3 +2,4 @@ pyarrow
 requests
 numpy
 ortools
+openpyxl

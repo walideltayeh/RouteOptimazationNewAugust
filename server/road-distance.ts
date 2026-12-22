@@ -227,10 +227,10 @@ export async function prefetchRoadMatrix(points: { lat: number; lng: number }[])
       if (!t) continue;
       for (let a = 0; a < batch.length; a++) {
         for (let b = a + 1; b < batch.length; b++) {
-          const meters = t.distances[a]?.[b];
-          if (typeof meters === 'number' && isFinite(meters)) {
-            const secs = t.durations?.[a]?.[b];
-            if (setPairKm(batch[a].lat, batch[a].lng, batch[b].lat, batch[b].lng, meters / 1000, Number.isFinite(secs) ? secs! / 60 : undefined)) filled++;
+          const meters = bothWays(t.distances[a]?.[b], t.distances[b]?.[a]);
+          if (Number.isFinite(meters)) {
+            const secs = t.durations ? bothWays(t.durations[a]?.[b], t.durations[b]?.[a]) : NaN;
+            if (setPairKm(batch[a].lat, batch[a].lng, batch[b].lat, batch[b].lng, meters / 1000, Number.isFinite(secs) ? secs / 60 : undefined)) filled++;
           }
         }
       }
@@ -268,24 +268,74 @@ export function roadPairKnown(lat1: number, lng1: number, lat2: number, lng2: nu
   return getPairKm(lat1, lng1, lat2, lng2) !== undefined;
 }
 
+/**
+ * One request to the road server, asked again when the connection itself
+ * failed.
+ *
+ * While a plan is being built the process is busy for seconds at a time and
+ * its kept-alive connection to the road server goes stale: the server has
+ * closed it, the close has not been read yet, and the next request is
+ * written into it. That request fails with "fetch failed" although the
+ * server is up. Unretried, it cost a rep its whole road matrix: planning a
+ * real country against a healthy local OSRM, three reps of seven were cut
+ * on straight-line estimates and the plan called itself a road plan.
+ *
+ * A second attempt opens a fresh connection. Asked again: a failed
+ * connection, a timeout, a 5xx or a 429. Not asked again: a 4xx, which is
+ * the server refusing this request (too many coordinates, no road near a
+ * point) and would refuse it again.
+ */
+const OSRM_ATTEMPTS = 3;
+async function osrmJson<T>(url: string, timeoutMs = 20000, attempts = OSRM_ATTEMPTS): Promise<{ ok: boolean; status: number; data: T | null }> {
+  let last: unknown = new Error('OSRM did not answer');
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) await new Promise(resolve => setTimeout(resolve, attempt === 1 ? 150 : 600));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, { signal: controller.signal });
+      if (resp.status >= 500 || resp.status === 429) {
+        last = new Error(`OSRM ${resp.status}`);
+        try { await resp.arrayBuffer(); } catch { /* the body is of no interest */ }
+        continue;
+      }
+      const data = await resp.json().catch(() => null) as T | null;
+      return { ok: resp.ok, status: resp.status, data };
+    } catch (err) {
+      last = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw last;
+}
+
+/**
+ * One figure for a pair of points from the two directions the road server
+ * gives: their average. The planner does not know which way a leg will be
+ * driven when it groups outlets, so it needs a figure that is right on
+ * average. The shorter direction, which this used to keep, is not: every
+ * one-way street and divided road was counted the easy way round. Driving
+ * the finished routes of four real markets stop by stop on the same road
+ * network came to 14 to 28 percent more kilometres than the plans said, in
+ * either direction of travel; with the average it is within a few percent.
+ */
+function bothWays(ab: number | undefined, ba: number | undefined): number {
+  const okAb = typeof ab === 'number' && Number.isFinite(ab), okBa = typeof ba === 'number' && Number.isFinite(ba);
+  return okAb && okBa ? (ab! + ba!) / 2 : okAb ? ab! : okBa ? ba! : NaN;
+}
+
 interface RoadTable { distances: number[][]; durations: number[][] | null }
-async function fetchTable(points: { lat: number; lng: number }[]): Promise<RoadTable | null> {
+async function fetchTable(points: { lat: number; lng: number }[], timeoutMs?: number, attempts?: number): Promise<RoadTable | null> {
   const osrmUrl = process.env.OSRM_URL;
   if (!osrmUrl) return null;
   const coords = points.map(p => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
   const url = `${osrmUrl.replace(/\/$/, '')}/table/v1/driving/${coords}?annotations=distance,duration`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
-  try {
-    const resp = await fetch(url, { signal: controller.signal });
-    if (!resp.ok) throw new Error(`OSRM ${resp.status}`);
-    const data = await resp.json() as { code?: string; distances?: (number | null)[][]; durations?: (number | null)[][]; message?: string };
-    if (data.code !== 'Ok' || !data.distances) throw new Error(data.message || data.code || 'no distances');
-    const clean = (m: (number | null)[][]) => m.map(row => row.map(v => (typeof v === 'number' && isFinite(v) ? v : NaN)));
-    return { distances: clean(data.distances), durations: data.durations ? clean(data.durations) : null };
-  } finally {
-    clearTimeout(timer);
-  }
+  const { ok, status, data } = await osrmJson<{ code?: string; distances?: (number | null)[][]; durations?: (number | null)[][]; message?: string }>(url, timeoutMs, attempts);
+  if (!ok) throw new Error(data?.message || `OSRM ${status}`);
+  if (!data || data.code !== 'Ok' || !data.distances) throw new Error(data?.message || data?.code || 'no distances');
+  const clean = (m: (number | null)[][]) => m.map(row => row.map(v => (typeof v === 'number' && isFinite(v) ? v : NaN)));
+  return { distances: clean(data.distances), durations: data.durations ? clean(data.durations) : null };
 }
 
 export async function prefetchOutletMatrix(points: { lat: number; lng: number }[]): Promise<{ filled: number; requests: number; failed: boolean }> {
@@ -300,11 +350,8 @@ export async function prefetchOutletMatrix(points: { lat: number; lng: number }[
   const store = (pts: { lat: number; lng: number }[], t: RoadTable) => {
     const m = t.distances, s = t.durations;
     for (let a = 0; a < pts.length; a++) for (let b = a + 1; b < pts.length; b++) {
-      // Roads are one-way here and there; take the shorter direction as the pair's distance, and its time with it.
-      const ab = m[a]?.[b], ba = m[b]?.[a];
-      const useAb = Number.isFinite(ab) && (!Number.isFinite(ba) || ab <= ba);
-      const meters = useAb ? ab : ba;
-      const secs = s ? (useAb ? s[a]?.[b] : s[b]?.[a]) : NaN;
+      const meters = bothWays(m[a]?.[b], m[b]?.[a]);
+      const secs = s ? bothWays(s[a]?.[b], s[b]?.[a]) : NaN;
       if (Number.isFinite(meters) && setPairKm(pts[a].lat, pts[a].lng, pts[b].lat, pts[b].lng, meters / 1000, Number.isFinite(secs) ? secs / 60 : undefined)) filled++;
     }
   };
@@ -330,28 +377,54 @@ export async function prefetchOutletMatrix(points: { lat: number; lng: number }[
   }
 }
 
+/**
+ * Road kilometres and free-flow minutes for a list of pairs, each the
+ * average of its two directions; null where the server had no answer. For
+ * measuring what driving costs in a market before any route exists: a
+ * sample of outlets, each with a near neighbour. Fifty pairs a request.
+ * This is asked while a planner waits for the blueprint, so it gives up
+ * early: eight seconds a request, two attempts, and nothing more is asked
+ * once a request has failed.
+ */
+export async function roadPairs(pairs: [{ lat: number; lng: number }, { lat: number; lng: number }][]): Promise<({ km: number; minutes: number } | null)[]> {
+  const out: ({ km: number; minutes: number } | null)[] = pairs.map(() => null);
+  if (!process.env.OSRM_URL) return out;
+  const per = Math.max(10, Math.floor(MAX_TABLE / 2));
+  for (let i = 0; i < pairs.length; i += per) {
+    const batch = pairs.slice(i, i + per), n = batch.length;
+    try {
+      const t = await fetchTable([...batch.map(p => p[0]), ...batch.map(p => p[1])], 8000, 2);
+      if (!t) break;
+      for (let k = 0; k < n; k++) {
+        const meters = bothWays(t.distances[k]?.[n + k], t.distances[n + k]?.[k]);
+        const secs = t.durations ? bothWays(t.durations[k]?.[n + k], t.durations[n + k]?.[k]) : NaN;
+        if (Number.isFinite(meters) && Number.isFinite(secs)) out[i + k] = { km: meters / 1000, minutes: secs / 60 };
+      }
+    } catch (err) {
+      lastOsrmError = (err as Error).message;
+      break;
+    }
+  }
+  return out;
+}
+
 /** The driven line for a sequence of stops: geometry, road km, minutes, and the km at which each stop is reached. */
 export async function osrmRoute(stops: { lat: number; lng: number }[]): Promise<{ coordinates: [number, number][]; distanceKm: number; durationMin: number; stopKm: number[] } | null> {
   const osrmUrl = process.env.OSRM_URL;
   if (!osrmUrl || stops.length < 2) return null;
   const coords = stops.map(p => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
   const url = `${osrmUrl.replace(/\/$/, '')}/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=false`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
   try {
-    const resp = await fetch(url, { signal: controller.signal });
-    if (!resp.ok) throw new Error(`OSRM ${resp.status}`);
-    const data = await resp.json() as { code?: string; routes?: { distance: number; duration: number; geometry: { coordinates: [number, number][] }; legs: { distance: number }[] }[] };
-    const r = data.routes?.[0];
-    if (data.code !== 'Ok' || !r) return null;
+    const { ok, status, data } = await osrmJson<{ code?: string; routes?: { distance: number; duration: number; geometry: { coordinates: [number, number][] }; legs: { distance: number }[] }[] }>(url);
+    if (!ok) throw new Error(`OSRM ${status}`);
+    const r = data?.routes?.[0];
+    if (!data || data.code !== 'Ok' || !r) return null;
     const stopKm = [0];
     for (const leg of r.legs) stopKm.push(stopKm[stopKm.length - 1] + leg.distance / 1000);
     return { coordinates: r.geometry.coordinates, distanceKm: r.distance / 1000, durationMin: r.duration / 60, stopKm };
   } catch (err) {
     lastOsrmError = (err as Error).message;
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 

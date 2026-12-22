@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { buildBlueprint, type BlueprintOutlet } from "../server/blueprint";
+import { DEFAULT_WORKDAY } from "../server/rtm";
 
 // A market around Beirut: `n` outlets on a grid `stepKm` apart.
 const market = (n: number, stepKm: number): BlueprintOutlet[] => {
@@ -41,6 +42,20 @@ describe("blueprint: the last plan's settings", () => {
 describe("blueprint: the team is sized on a forecast of the day that holds", () => {
   // A city of kiosks and supermarkets: calls of 8 and 30 minutes, so days are balanced by working time.
   const mixed = (n: number, stepKm: number): BlueprintOutlet[] => market(n, stepKm).map((o, i) => ({ ...o, channel: i % 3 === 0 ? "Supermarket" : "Kiosk", visitFrequency: i % 3 === 0 ? 4 : 2 }));
+
+  it("sizes the team on the road server's driving where there is one", () => {
+    // The same city, but its road server says a short hop costs three times what a straight line suggests.
+    const plain = buildBlueprint({ outlets: mixed(1800, 0.2) });
+    const roads = buildBlueprint({ outlets: mixed(1800, 0.2), roadServer: true, workday: { ...DEFAULT_WORKDAY, travelFactors: [{ km: 1, factor: 3 }, { km: Infinity, factor: 1.2 }] } });
+    expect(plain.workload.travelFactor).toBe(1);
+    expect(plain.workload.travelFactors).toBeNull();
+    expect(roads.workload.travelFactor).toBeGreaterThan(1.5);
+    expect(roads.workload.travelMinutesPerCall).toBeGreaterThan(1.5 * plain.workload.travelMinutesPerCall);
+    // More of the day goes on driving, so fewer calls fit it and the team is no smaller.
+    expect(roads.workload.sustainableCallsPerDay).toBeLessThanOrEqual(plain.workload.sustainableCallsPerDay);
+    expect(roads.headcount.reps).toBeGreaterThanOrEqual(plain.headcount.reps);
+    expect(roads.workload.dayHoursAtBand).toBeLessThanOrEqual(0.96 * 8 + 0.05);
+  });
 
   it("forecasts the drive between calls from how far apart the outlets are", () => {
     const tight = buildBlueprint({ outlets: market(900, 0.15) }), spread = buildBlueprint({ outlets: market(900, 3) });

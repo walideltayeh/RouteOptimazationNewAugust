@@ -268,7 +268,9 @@ kilometre.
   periodic-VRP local search (segment relocation and CROSS exchange priced by
   re-toured days), and compared with a straight-line cut. Days are then
   sequenced so consecutive working days are neighbours (exact up to eight
-  days, nearest neighbour plus 2-opt beyond).
+  days, nearest neighbour plus 2-opt beyond). Two pieces more than 45
+  minutes' drive apart are not joined to bring their days into the visits
+  band: that put ferry crossings and 80 km inter-city drives inside a day.
 - **Weeks.** A day's outlets are shared between alternating weeks by a
   straight cut wherever that keeps both weeks in band and drives no more
   than 4% further, so the two routes never cross. Frequencies whose weeks
@@ -307,6 +309,25 @@ kilometre.
   times are used, multiplied by 1.6 for traffic, parking and the walk to
   the door (`roadTimeFactor`); the scorecard says which basis a plan was
   timed on.
+- **On a road server.** A pair of outlets is the average of its two driving
+  directions (the shorter of the two, kept before, counted every one-way
+  street the easy way round: finished routes driven stop by stop on the
+  road network came to 14 to 28% more kilometres than the plan said). The
+  estimate of driving between calls - what the team is sized on and the
+  days are balanced by - is measured against the server on a sample of the
+  market's own outlets and their neighbours, by length of drive
+  (`roadTravelFactors` in `server/routes.ts`): a 300 m hop round a one-way
+  block costs three to four times the straight-line guess, a 20 km run
+  about what it says. Before that the forecast day was 0.2 to 0.5 hours
+  shorter than the day built on roads, and 10 to 58% of days ran over the
+  shift when driven; now forecast and built day agree within 0.1 hour and
+  0 to 2% run over (the Canary Islands 9%). A request the server drops is
+  asked again: a stale connection used to cost a rep its whole road matrix,
+  silently.
+- **Without one, driving is under-counted.** On six real markets the
+  straight-line estimate came to about half of the road server's driving
+  time. A straight-line plan's days are about half an hour longer on the
+  road than it says; set `OSRM_URL`.
 - **Same file, same plan.** The route-cost search used to stop after four
   seconds a rep, so a slower machine could return a different plan; it is
   now capped by counted work instead. A slower machine takes longer and
@@ -430,6 +451,12 @@ background optimization, a plan on a budget, lasso edits and their undo,
 exports, and a pinned route move. GitHub Actions runs typecheck, tests and build on every
 push to `main` and every pull request (`.github/workflows/ci.yml`).
 
+**Moving one outlet by hand** moves all of its visits: a weekly outlet goes
+to the same weekday in every week, a fortnightly one to the target week and
+the week two on (the repeats of a day are read off the cycle, not guessed
+from which outlets two routes share). **Applying a saved scenario** leaves
+out any outlet deleted since it was captured, and says how many.
+
 **Benchmark.** The tests say the engine does what it was written to do;
 `bench/` asks whether that is any good. It plans fifteen real markets
 (open Overture Maps places: Cairo, Istanbul, Ho Chi Minh City, the whole
@@ -439,3 +466,6 @@ travelling-salesman local search, a vehicle-routing solver and a
 compactness-first clustering. `bench/run.sh <tag>` runs it for the code as
 it stands; `bench/README.md` has what it found, what was changed for it,
 and what is still weak. Run it before and after any change to the planner.
+`bench/scenarios/` holds the all-round checks: the same markets on a real
+road server, every setting a planner can change, edits and their undo, row
+order, and the screens in a browser.

@@ -186,6 +186,25 @@ export interface WorkdayModel {
    * two towns count as the fast leg it is.
    */
   roadTimeFactor: number;
+  /**
+   * What the estimate of driving between calls (travelPerVisit) is
+   * multiplied by, by the straight-line length of the drive: each entry
+   * holds for drives up to `km`, the last for anything longer. Absent
+   * without a road server. With one, the ratio of the server's driving
+   * time to the estimate's on a sample of this market's own outlets and
+   * their neighbours: winding mountain roads, one-way centres and islands
+   * make the same straight-line gap cost very different drives, a short hop
+   * round the block far more than a long run on a highway, and the team is
+   * sized on this.
+   */
+  travelFactors?: { km: number; factor: number }[];
+}
+/** What a drive of this straight-line length is multiplied by under a workday model's road calibration (1 without one). */
+export function travelFactorAt(km: number, wd: WorkdayModel): number {
+  const t = wd.travelFactors;
+  if (!t || t.length === 0) return 1;
+  for (const step of t) if (km <= step.km) return step.factor;
+  return t[t.length - 1].factor;
 }
 export const DEFAULT_WORKDAY: WorkdayModel = { shiftMinutes: 480, breakMinutes: 30, commuteMinutes: 40, speedKmh: 25, detourFactor: 1.3, roadTimeFactor: 1.6 };
 
@@ -324,7 +343,7 @@ export function travelPerVisit(
     const before = new Map<number, number>();
     if (last) lastIdx.forEach((i, p) => before.set(i, last![p]));
     const here = idx.map((i, p) => (near.length > 0 && near[p] > 0 ? near[p] : before.get(i) ?? 0));
-    idx.forEach((i, p) => { const leg = Math.min(TRAVEL_CAP_KM, here[p]); km[i] += leg; minutes[i] += legMinutes(leg, false, wd); });
+    idx.forEach((i, p) => { const leg = Math.min(TRAVEL_CAP_KM, here[p]); km[i] += leg; minutes[i] += legMinutes(leg, false, wd) * travelFactorAt(leg, wd); });
     last = here; lastIdx = idx;
   }
   for (let i = 0; i < n; i++) { km[i] /= times[i]; minutes[i] /= times[i]; }
