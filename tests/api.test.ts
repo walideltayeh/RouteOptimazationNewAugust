@@ -198,7 +198,28 @@ describe("plan lifecycle", () => {
     const cells = after.filter(c => c.outletIds.includes(outlet.id));
     expect(cells.length).toBe(2);
     expect(cells.every(c => c.repId === target.repId && c.dayOfWeek === target.dayOfWeek)).toBe(true);
+    expect(Math.abs(cells[0].week - cells[1].week)).toBe(2);       // a fortnightly outlet: two weeks apart, as before
     expect((await call("viewer", "POST", `/api/outlets/${outlet.id}/move-to-route`, { repId: target.repId, week: 1, dayOfWeek: 6 })).status).toBe(403);
+
+  });
+  it("a scenario applied after outlets were deleted leaves no visit to an outlet that is gone", async () => {
+    const captured = await call("planner", "POST", "/api/scenarios/capture", { name: "before the delete" });
+    expect(captured.status).toBeLessThan(300);
+    const outlets: any[] = (await call("planner", "GET", "/api/outlets")).data;
+    const gone = outlets.filter(o => o.repId).slice(0, 3).map(o => o.id);
+    expect((await call("planner", "POST", "/api/outlets/delete-many", { outletIds: gone })).data.deleted).toBe(3);
+    const applied = await call("planner", "POST", `/api/scenarios/${captured.data.id}/apply`, {});
+    expect(applied.status).toBe(200);
+    expect(applied.data.missingOutlets).toBe(3);
+    const ids = new Set(((await call("planner", "GET", "/api/outlets")).data as any[]).map(o => o.id));
+    const schedules: any[] = (await call("planner", "GET", "/api/schedules")).data;
+    expect(schedules.length).toBeGreaterThan(0);
+    for (const c of schedules) {
+      expect(c.outletIds.every((id: string) => ids.has(id))).toBe(true);
+      expect([...c.routeOrder].sort()).toEqual([...c.outletIds].sort());
+    }
+    // The three come back with an undo of the delete only if that step still fits the plan; either way nothing dangles.
+    expect(schedules.some(c => c.outletIds.some((id: string) => gone.includes(id)))).toBe(false);
   });
   it("the plan survives a restart of the routes on the same data directory", async () => {
     const before = (await call("viewer", "GET", "/api/schedules")).data.length;
@@ -868,5 +889,25 @@ describe("the weeks of a weekday: fortnightly halves and monthly quarters cut al
       expect(seen.get(id)?.length, o.name).toBe(o.visitFrequency);
       expect(new Set(seen.get(id)!.map(v => v.day)).size, o.name).toBe(1);
     }
+
+    // A weekly outlet moves with all four of its visits. The weeks of a weekday share little but their weekly
+    // outlets, and telling a route's repeats from shared outlets moved two visits and left two on the old weekday.
+    const weekly = Array.from(outlets.values()).find((o: any) => o.repId && o.visitFrequency === 4)!;
+    expect(weekly).toBeTruthy();
+    const now: any[] = schedules;
+    const was = now.filter(c => c.outletIds.includes(weekly.id));
+    expect(was.length).toBe(4);
+    const other = now.find(c => c.repId === weekly.repId && c.dayOfWeek !== was[0].dayOfWeek && c.outletIds.length > 0)!;
+    const movedWeekly = await call("planner", "POST", `/api/outlets/${weekly.id}/move-to-route`, { repId: other.repId, week: other.week, dayOfWeek: other.dayOfWeek });
+    expect(movedWeekly.status).toBe(200);
+    const then: any[] = (await call("planner", "GET", "/api/schedules")).data;
+    const on = then.filter(c => c.outletIds.includes(weekly.id));
+    expect(on.map(c => c.week).sort()).toEqual([1, 2, 3, 4]);
+    expect(on.every(c => c.repId === other.repId && c.dayOfWeek === other.dayOfWeek)).toBe(true);
+    // And back again: the four visits return to the weekday they came from.
+    const back = await call("planner", "POST", `/api/outlets/${weekly.id}/move-to-route`, { repId: was[0].repId, week: was[0].week, dayOfWeek: was[0].dayOfWeek });
+    expect(back.status).toBe(200);
+    const again: any[] = (await call("planner", "GET", "/api/schedules")).data;
+    expect(again.filter(c => c.outletIds.includes(weekly.id)).every(c => c.dayOfWeek === was[0].dayOfWeek)).toBe(true);
   }, 240_000);
 });

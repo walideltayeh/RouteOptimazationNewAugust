@@ -8,7 +8,7 @@ import { loadBlob, saveBlob, deleteBlob } from "./persist";
 import { isAdminConfigured, verifyAdmin, adminCredentialSource } from "./admin-credentials";
 import { solveBalancedGroups } from "./balanced-solver";
 import { detectGeoOutliers, type GeoOutlier } from "./geo-outliers";
-import { classifyChannel, callMinutesFor, chooseHeadcount, kthNeighbourKm, travelPerVisit, DEFAULT_WORKDAY, dayMinutes, guessWorkingWeek, median, type DayAccess } from "./rtm";
+import { classifyChannel, callMinutesFor, chooseHeadcount, kthNeighbourKm, travelPerVisit, legMinutes, DEFAULT_WORKDAY, dayMinutes, guessWorkingWeek, median, type DayAccess, type WorkdayModel } from "./rtm";
 import { cleanRouteEnds, repsNamed, describeEnds, samePoint, formatPoint, type RepEnds, type RouteEndsSetting } from "@shared/route-ends";
 import { accessByOutlet, accessFromLegs, anchorsOf, assignEnds, checkRouteEnds } from "./route-ends";
 import type { RouteEnds as StopAnchors } from "./route-order";
@@ -76,7 +76,7 @@ import Papa from "papaparse";
 import { exec } from "child_process";
 import { promisify } from "util";
 import { performAdvancedClustering as performAdvancedClusteringJS } from "./clustering-algorithms";
-import { geoDist, roadMinutes, setDistanceMode, getDistanceMode, prefetchRoadMatrix, prefetchOutletMatrix, clearRoadMatrix, haversineKm, setBarriers, osrmConfigured, osrmRoute, roadMatrixSize, type Barrier, type DistanceMode } from "./road-distance";
+import { geoDist, roadMinutes, setDistanceMode, getDistanceMode, prefetchRoadMatrix, prefetchOutletMatrix, roadPairs, clearRoadMatrix, haversineKm, setBarriers, osrmConfigured, osrmRoute, roadMatrixSize, type Barrier, type DistanceMode } from "./road-distance";
 import { generateAdvancedSchedule, reoptimizeSchedules, validateSchedule } from "./advanced-scheduling";
 
 const execAsync = promisify(exec);
@@ -2730,10 +2730,116 @@ let balanceBy: 'visits' | 'time' = 'visits';
 let workloadMean = 0;
 const workloadWeight = new Map<string, number>();
 const wOf = (o: { id: string }) => (balanceBy === 'time' ? workloadWeight.get(o.id) ?? 1 : 1);
+/**
+ * What the estimate of driving between calls is multiplied by for the plan
+ * in hand, by length of drive: nothing on straight lines, and on roads what
+ * the road server says the estimate is worth in this market
+ * (roadTravelFactors).
+ */
+type TravelFactors = { km: number; factor: number }[];
+let roadTravel: TravelFactors | null = null;
+const workdayNow = (): WorkdayModel => (roadTravel ? { ...DEFAULT_WORKDAY, travelFactors: roadTravel } : DEFAULT_WORKDAY);
 /** Minutes a visit takes in the outlet and getting to it from a neighbour visited the same week (travelPerVisit, server/rtm.ts). */
 function visitMinutes(outlets: Outlet[]): number[] {
-  const travel = travelPerVisit(outlets, cycleShape(workingWeek.length || 5).repeats);
+  const travel = travelPerVisit(outlets, cycleShape(workingWeek.length || 5).repeats, workdayNow());
   return outlets.map((o, i) => callMinutesFor(o, 15, true) + travel.minutes[i]);
+}
+/**
+ * How the road server's driving time compares with the estimate's, in this
+ * market: the two measured on the same pairs, a spread of outlets each with
+ * its second nearest neighbour - among all outlets, among those seen twice
+ * a month or more, three times, four times, because those are the drives
+ * the estimate is made of (travelPerVisit).
+ *
+ * The estimate assumes a road 1.3 times the straight line, at town speed
+ * and then open-road speed. Roads are not that alike. Planned on a real
+ * road network, the day the blueprint forecast was 0.2 to 0.5 hours shorter
+ * than the day that was built - in Lebanon's mountains, on the Canary
+ * Islands, in Ho Chi Minh City's one-way centre and along Oman's coast - so
+ * the team it sized was working days over the shift. A hop of 300 metres
+ * round a one-way block costs two to three times the estimate, a run of
+ * 20 km on a highway about what the estimate says: one factor for both
+ * overshot as far as the estimate had undershot, so the factor goes by the
+ * length of the drive. With it the forecast, the balancing weights and the
+ * budget plan all count driving as the road server will, when the routes
+ * are timed.
+ *
+ * The sample is taken in order of position, not of id, so the same file
+ * gives the same factors however often it is uploaded.
+ */
+const TRAVEL_FACTOR_STEPS_KM = [0.3, 0.6, 1.2, 2.5, 5, 10, 20];
+const roadTravelCache = new Map<string, TravelFactors | null>();
+/** When the road server last failed to answer the sample: it is not asked again for a minute, so a server that is down does not hold up every blueprint. */
+let roadTravelFailedAt = 0;
+async function roadTravelFactors(all: Outlet[]): Promise<TravelFactors | null> {
+  if (!osrmConfigured()) return null;
+  const outlets = all.filter(o => o.territory !== 'Excluded' && o.geoStatus !== 'offset' && o.territory !== 'Needs Review' && Number.isFinite(o.latitude) && Number.isFinite(o.longitude));
+  if (outlets.length < 40) return null;
+  const repeats = cycleShape(workingWeek.length || 5).repeats;
+  const pairs: [{ lat: number; lng: number }, { lat: number; lng: number }][] = [];
+  const straight: number[] = [];
+  let sum = 7;
+  for (let level = 1; level <= repeats; level++) {
+    const pool = outlets.filter(o => Math.min(repeats, Math.max(1, Math.round(o.visitFrequency || 1))) >= level);
+    if (pool.length < 3) break;
+    const ordered = pool.slice().sort((x, y) => x.latitude - y.latitude || x.longitude - y.longitude);
+    const step = Math.max(1, Math.floor(ordered.length / 120));
+    for (let i = Math.floor(step / 2), taken = 0; i < ordered.length && taken < 120; i += step, taken++) {
+      const o = ordered[i];
+      // The second nearest of the pool that is not at the same door.
+      let d1 = Infinity, d2 = Infinity, first: Outlet | null = null, second: Outlet | null = null;
+      for (const q of pool) {
+        if (q === o) continue;
+        const d = haversineKm(o.latitude, o.longitude, q.latitude, q.longitude);
+        if (d < 0.03) continue;
+        if (d < d1) { d2 = d1; second = first; d1 = d; first = q; } else if (d < d2) { d2 = d; second = q; }
+      }
+      const to = second ?? first;
+      if (!to) continue;
+      pairs.push([{ lat: o.latitude, lng: o.longitude }, { lat: to.latitude, lng: to.longitude }]);
+      straight.push(second ? d2 : d1);
+      sum = (sum * 31 + Math.round(o.latitude * 1e5) + Math.round(o.longitude * 1e5) * 7 + level) % 2147483647;
+    }
+  }
+  const key = `${outlets.length}|${repeats}|${sum}`;
+  if (roadTravelCache.has(key)) return roadTravelCache.get(key)!;
+  if (Date.now() - roadTravelFailedAt < 60000) return null;
+  const answers = await roadPairs(pairs);
+  const road = TRAVEL_FACTOR_STEPS_KM.map(() => 0).concat(0), estimate = road.slice(), count = road.slice();
+  let roadAll = 0, estimateAll = 0, n = 0;
+  answers.forEach((a, i) => {
+    if (!a) return;
+    let bin = TRAVEL_FACTOR_STEPS_KM.findIndex(km => straight[i] <= km);
+    if (bin < 0) bin = TRAVEL_FACTOR_STEPS_KM.length;
+    const r = a.minutes * DEFAULT_WORKDAY.roadTimeFactor, e = legMinutes(straight[i], false, DEFAULT_WORKDAY);
+    road[bin] += r; estimate[bin] += e; count[bin]++; roadAll += r; estimateAll += e; n++;
+  });
+  // Too few answers to go by (a server without this market's map): the estimate stands.
+  let factors: TravelFactors | null = null;
+  if (n >= 30 && estimateAll > 0) {
+    const clamp = (x: number) => Math.round(Math.max(0.6, Math.min(4, x)) * 100) / 100;
+    const overall = clamp(roadAll / estimateAll);
+    // A length with few pairs of its own takes the figure of the nearest length that has enough.
+    const own = road.map((r, b) => (count[b] >= 8 && estimate[b] > 0 ? clamp(r / estimate[b]) : null));
+    const filled = own.map((f, b) => {
+      if (f !== null) return f;
+      for (let d = 1; d < own.length; d++) {
+        const lo = own[b - d], hi = own[b + d];
+        if (lo !== null && lo !== undefined) return lo;
+        if (hi !== null && hi !== undefined) return hi;
+      }
+      return overall;
+    });
+    factors = filled.map((factor, b) => ({ km: TRAVEL_FACTOR_STEPS_KM[b] ?? Infinity, factor }));
+  }
+  if (n >= 30 || answers.length === 0) {
+    if (roadTravelCache.size >= 8) roadTravelCache.delete(roadTravelCache.keys().next().value as string);
+    roadTravelCache.set(key, factors);
+  } else {
+    roadTravelFailedAt = Date.now();
+  }
+  console.log(`[road] driving between calls against the straight-line estimate, by length of drive: ${factors ? factors.map(f => `${Number.isFinite(f.km) ? `to ${f.km} km` : 'beyond'} x${f.factor}`).join(', ') : 'not measured'} (${n} of ${pairs.length} sample pairs answered)`);
+  return factors;
 }
 /** Sets the weights for a full run: the mean is taken over the whole universe and kept for rebuilds. */
 function prepareWorkloadWeights(outlets: Outlet[]) {
@@ -2788,6 +2894,8 @@ const roomAbove = (mean: number, atLeast: number) => {
 // Monday-to-Friday one, and the user's settings were quietly undone by the
 // button labelled "Reoptimize".
 interface PlanSettings {
+  /** What the road server made of the driving estimate for this plan, by length of drive (roadTravelFactors); absent on straight lines. */
+  roadTravelFactors?: { km: number | null; factor: number }[] | null;
   workingDays: number[];
   cycleWorkingDays: number;
   minVisitsPerDay: number;
@@ -2857,6 +2965,10 @@ function applyPlanSettings(): PlanSettings | null {
   setDistanceMode(planSettings.distanceMode === 'road' ? 'road' : planSettings.distanceMode === 'grid' ? 'grid' : 'haversine');
   setBarriers(planSettings.barriers ?? []);
   balanceBy = planSettings.balanceBy === 'time' ? 'time' : 'visits';
+  // (Saved as JSON, where the open-ended last step's Infinity is a null.)
+  roadTravel = Array.isArray(planSettings.roadTravelFactors) && planSettings.roadTravelFactors.length > 0
+    ? planSettings.roadTravelFactors.map(f => ({ km: f.km ?? Infinity, factor: f.factor }))
+    : null;
   workloadMean = planSettings.workloadMean ?? 0;
   return planSettings;
 }
@@ -3157,6 +3269,31 @@ async function buildAnchorAwareSchedulesFromZones(rep: Rep, zoneGroups: Outlet[]
   let pieces = reachabilityComponents(repOutlets, maxHopKm);
 
   const loadOfPiece = (g: Outlet[]) => g.reduce((sum, o) => sum + runLoadOf(o), 0);
+  // What the drive across the gap between two pieces costs, in minutes: their
+  // nearest pair, by the road server's time where it has one.
+  const hopMinutes = (a: Outlet[], b: Outlet[]): number => {
+    let best = Infinity, p: Outlet | null = null, q: Outlet | null = null;
+    for (const x of a) for (const y of b) {
+      const d = geoDist(x.latitude, x.longitude, y.latitude, y.longitude);
+      if (d < best) { best = d; p = x; q = y; }
+    }
+    if (!p || !q) return Infinity;
+    const road = getDistanceMode() === 'road' ? roadMinutes(p.latitude, p.longitude, q.latitude, q.longitude) : undefined;
+    return road !== undefined
+      ? road * DEFAULT_WORKDAY.roadTimeFactor
+      : legMinutes(haversineKm(p.latitude, p.longitude, q.latitude, q.longitude), false, DEFAULT_WORKDAY);
+  };
+  // Two pieces this far apart, in driving time, are not joined to bring
+  // their days into the visits band: a full day has about that much room in
+  // the shift, and the drive would be inside the day every time it is
+  // driven. On real roads the gap between two islands is a ferry: joined, to
+  // keep six days a month in the band, the Canary Islands got days of 12
+  // and 13 hours. Each piece keeps the days its load earns instead, some of
+  // them outside the band. (A piece too small to be a day is still joined
+  // to its nearest neighbour whatever the gap: tried, giving fifteen outlets
+  // an hour away a weekday of their own left the rest of that rep's month a
+  // sixth heavier and fifteen of its days over the shift.)
+  const FAR_HOP_MINUTES = 45;
   const mergeInto = (from: number) => {
     let to = -1, gap = Infinity;
     for (let j = 0; j < pieces.length; j++) {
@@ -3242,6 +3379,7 @@ async function buildAnchorAwareSchedulesFromZones(rep: Rep, zoneGroups: Outlet[]
           if (g < gap) { gap = g; j = k; }
         }
         if (j < 0) continue;
+        if (hopMinutes(pieces[i], pieces[j]) > FAR_HOP_MINUTES) continue;
         const merged = pieces.map((p, k) => k === i ? [...p, ...pieces[j]] : p).filter((_, k) => k !== j);
         const loads = merged.map(loadOfPiece);
         const b = daysOutOfBand(loads, apportion(loads));
@@ -3360,6 +3498,16 @@ async function buildAnchorAwareSchedulesFromZones(rep: Rep, zoneGroups: Outlet[]
 // within a legal hop of them - and the cells they became, per rep. The
 // territory feedback pass reads this: a pocket's spare capacity is not room
 // the rep's core can use, and a pocket's overflow cannot be shed.
+/**
+ * Lets the server answer whatever is waiting before the planner carries on.
+ * A build is long stretches of arithmetic, and awaiting a function that
+ * never waits on anything does not hand the turn back: with 15,000 outlets
+ * a health check sent during the build waited four and a half minutes for
+ * its answer, long enough for a host to decide the server is gone. Called
+ * between reps and between the stages of the territory cut.
+ */
+const breathe = () => new Promise<void>(resolve => setImmediate(resolve));
+
 let pocketGroups = new Set<number>();
 const pocketCellsByRep = new Map<string, Set<string>>();
 // Days still over the shift in each rep's month as it was last built, and the
@@ -6026,6 +6174,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const routeEnds = endsCheck.setting;
 
       balanceBy = req.body.balanceBy === 'time' ? 'time' : 'visits';
+      // On roads, driving is weighed as the road server will time it.
+      roadTravel = req.body.distanceMode === 'road' ? await roadTravelFactors(outlets) : null;
       prepareWorkloadWeights(outlets);
       if (balanceBy === 'time') {
         const ws = Array.from(workloadWeight.values()).sort((a, b) => a - b);
@@ -6380,6 +6530,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // (a nearest-neighbour tour per territory) is within 3% of the
       // polished territories', so a market whose shape needs curved borders
       // keeps them.
+      await breathe();
       if (allReps.length > 1) {
         const t0 = Date.now();
         const byLine = lineSplit(outlets, allReps.length, monthlyVisitsOf, territoryBand);
@@ -6398,6 +6549,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // per rep later, and the detour estimate that would stand in for it
       // here shrinks "within a kilometre" and "within the hop limit" by the
       // detour factor and so misses pockets the straight-line run hands over.
+      await breathe();
       if (maxHopKm > 0) {
         const modeBefore = getDistanceMode();
         setDistanceMode('haversine');
@@ -6450,6 +6602,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           console.log(`${rep.name} will cover zones: ${repZones.map(z => z.id + 1).join(', ')} (${repOutlets.length} outlets after balancing)`);
         }
         built.push(repOutlets.length > 0 ? await buildAnchorAwareSchedulesFromZones(rep, [repOutlets]) : []);
+        await breathe();
         if (repIndex % 5 === 0) {
           await emitProgress(70 + Math.floor((repIndex / allReps.length) * 12), 'Scheduling', `Generating schedule for rep ${repIndex + 1} of ${allReps.length}...`);
         }
@@ -6596,6 +6749,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           for (const i of Array.from(touched)) {
             if (repOutletGroups[i].length > 0) built[i] = await buildAnchorAwareSchedulesFromZones(allReps[i], [repOutletGroups[i]]);
             else { built[i] = []; monthShiftByRep.delete(allReps[i].id); pocketCellsByRep.delete(allReps[i].id); }
+            await breathe();
           }
           const members = new Map<number, number[]>();
           for (const i of Array.from(touched)) { const g = groupOf(i); members.set(g, [...(members.get(g) ?? []), i]); }
@@ -6765,6 +6919,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         barriers,
         bandAuto: req.body.bandAuto === true,
         hopAuto: req.body.hopAuto === true,
+        roadTravelFactors: roadTravel ? roadTravel.map(f => ({ km: Number.isFinite(f.km) ? f.km : null, factor: f.factor })) : null,
         // The market this plan was made for, so a file from another country
         // is not planned on this one's working week by the next blueprint.
         country: typeof req.body.country === 'string'
@@ -6862,8 +7017,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     const meta = await loadBlob(UPLOAD_META_KEY).then(t => (t ? JSON.parse(t) : null)).catch(() => null);
     const list = outlets ?? await storage.getOutlets();
     const ends = routeEndsFor(list);
+    // With a road server the plan will be on roads, and so is its forecast.
+    const travelFactors = await roadTravelFactors(list);
     const build = (access: Map<string, number> | null) => buildBlueprint({
       outlets: list,
+      workday: travelFactors ? { ...DEFAULT_WORKDAY, travelFactors } : undefined,
       saved: fromDataOnly && planSettings ? { ...planSettings, bandAuto: true, hopAuto: true } : planSettings,
       upload: meta,
       roadServer: osrmConfigured(),
@@ -6978,6 +7136,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         budgetReps: budget, cycleDays, maxVisitsPerDay,
         // The team size the blueprint recommends covers everything, by the app's own word.
         coverAllFrom: bp.headcount.reps,
+        workday: bp.workload.travelFactors ? { ...DEFAULT_WORKDAY, travelFactors: bp.workload.travelFactors.map(f => ({ km: f.km ?? Infinity, factor: f.factor })) } : undefined,
       });
       console.log(`[coverage] ${universe.length} outlets, budget ${budget} of ${bp.headcount.reps}: ${plan.mode}, ${plan.covered.outlets} covered in ${plan.covered.areas} of ${plan.areas.length} areas (${Date.now() - started} ms)`);
       if (coverageCache.size >= 6) coverageCache.delete(coverageCache.keys().next().value as string);
@@ -7538,22 +7697,49 @@ export async function registerRoutes(app: Express): Promise<Server> {
       for (const rep of snapshot.reps) {
         await storage.createRepWithId(rep);
       }
+      // The outlets are today's, not the scenario's: some it planned may have
+      // been deleted since, and some may have been added. A deleted outlet
+      // was left on its days as an id that led nowhere, and an outlet added
+      // since kept a rep that the scenario's team does not have.
+      const existing = new Set((await storage.getOutlets()).map(o => o.id));
+      const inScenario = new Set(snapshot.outlets.map(o => o.id));
       for (const o of snapshot.outlets) {
-        await storage.updateOutlet(o.id, { repId: o.repId, territory: o.territory, cluster: o.cluster });
+        if (existing.has(o.id)) await storage.updateOutlet(o.id, { repId: o.repId, territory: o.territory, cluster: o.cluster });
       }
-      await storage.createSchedules(snapshot.schedules.map(s => ({
-        repId: s.repId, week: s.week, dayOfWeek: s.dayOfWeek,
-        outletIds: s.outletIds as string[], routeOrder: s.routeOrder as string[],
-        totalDistance: s.totalDistance ?? undefined, estimatedDuration: s.estimatedDuration ?? undefined,
-        driveMinutes: s.driveMinutes ?? undefined,
-        startKm: s.startKm ?? undefined, endKm: s.endKm ?? undefined,
-        startDriveMinutes: s.startDriveMinutes ?? undefined, endDriveMinutes: s.endDriveMinutes ?? undefined,
-      })));
+      const repsNow = new Set(snapshot.reps.map(r => r.id));
+      let unplanned = 0;
+      for (const o of await storage.getOutlets()) {
+        if (inScenario.has(o.id) || !o.repId || repsNow.has(o.repId)) continue;
+        await storage.updateOutlet(o.id, { repId: null, pinnedRoute: null });
+        unplanned++;
+      }
+      const gone = new Set<string>();
+      const restored = snapshot.schedules.map(s => {
+        const ids = (s.outletIds as string[]).filter(id => { if (existing.has(id)) return true; gone.add(id); return false; });
+        const order = ((s.routeOrder as string[]) || []).filter(id => existing.has(id));
+        // A day that lost a stop is no longer the length it was measured at.
+        const same = ids.length === (s.outletIds as string[]).length;
+        return {
+          repId: s.repId, week: s.week, dayOfWeek: s.dayOfWeek,
+          outletIds: ids, routeOrder: order.length === ids.length ? order : ids,
+          totalDistance: same ? s.totalDistance ?? undefined : undefined, estimatedDuration: same ? s.estimatedDuration ?? undefined : undefined,
+          driveMinutes: same ? s.driveMinutes ?? undefined : undefined,
+          startKm: same ? s.startKm ?? undefined : undefined, endKm: same ? s.endKm ?? undefined : undefined,
+          startDriveMinutes: same ? s.startDriveMinutes ?? undefined : undefined, endDriveMinutes: same ? s.endDriveMinutes ?? undefined : undefined,
+        };
+      }).filter(s => s.outletIds.length > 0);
+      await storage.createSchedules(restored);
+      if (gone.size > 0 || unplanned > 0) console.log(`[scenario] "${scenario.name}" applied: ${gone.size} of its outlets no longer exist and were left out; ${unplanned} outlet(s) added since are not in it`);
 
       for (const sc of scenarioIndex) delete sc.live;
       scenario.live = true;
       saveScenarioIndex();
-      res.json({ success: true, applied: scenario.name, kpis: scenario.kpis });
+      res.json({
+        success: true, applied: scenario.name, kpis: scenario.kpis, missingOutlets: gone.size, outletsNotInScenario: unplanned,
+        message: gone.size > 0 || unplanned > 0
+          ? `${scenario.name} applied. ${gone.size > 0 ? `${gone.size} outlet(s) it planned have been deleted since and are left out. ` : ''}${unplanned > 0 ? `${unplanned} outlet(s) added since are not in it: run Optimize to plan them.` : ''}`.trim()
+          : `${scenario.name} applied.`,
+      });
     } catch (error) {
       console.error("Scenario apply error:", error);
       res.status(500).json({ message: "Failed to apply scenario" });
@@ -7995,18 +8181,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch { return null; }
   }
 
-  // The cells that repeat the target's day-group: same rep, same weekday,
-  // and sharing a good part of its outlets (the fortnightly and weekly
-  // outlets recur on every repeat). Target first, then by week.
-  function mirrorCells(target: Schedule, cells: Schedule[]): Schedule[] {
-    const t = new Set(target.outletIds as string[]);
+  // The days an outlet with `visits` visits a cycle is seen on when one of
+  // them is the target: the other runs of the target's day-group that its
+  // frequency calls for - every run for a weekly outlet, the run two weeks
+  // on for a fortnightly one, the target alone for a monthly one. Target
+  // first, then by week.
+  //
+  // This used to be told from the routes themselves: same rep, same
+  // weekday, and at least 40% of the outlets in common. Two weeks of a
+  // weekday have only their weekly outlets in common - a tenth of the day,
+  // say - so for a weekly outlet the group came out as weeks 1 and 3: moved
+  // to Tuesday by hand, it was visited two Tuesdays and stayed on its old
+  // weekday for the other two weeks, and the message said it had moved.
+  function mirrorCells(target: Schedule, cells: Schedule[], visits: number): Schedule[] {
+    const { repeats, dayGroups, cycleDays } = cycleShape(workingWeek.length || 5);
+    const cellOf = (c: Schedule) => cycleCellOf(c.week, c.dayOfWeek, workingWeek, dayGroups, cycleDays, cycleStartSlot);
+    const at = cellOf(target);
+    // A day outside the cycle's pattern (a bonus day of a long month) repeats nothing.
+    if (!at) return [target];
+    const times = Math.max(1, Math.min(Math.round(visits) || 1, repeats));
+    let runs = [at.repeat];
+    for (let bucket = 0; bucket < bucketsForFrequency(times, repeats); bucket++) {
+      const seen = repeatsForBucket(times, repeats, bucket);
+      if (seen.includes(at.repeat)) { runs = seen; break; }
+    }
     const mirrors = cells.filter(c => {
       if (c.id === target.id) return true;
-      if (c.repId !== target.repId || c.dayOfWeek !== target.dayOfWeek) return false;
-      const ids = c.outletIds as string[];
-      if (ids.length === 0 || t.size === 0) return false;
-      const shared = ids.filter(id => t.has(id)).length;
-      return shared >= Math.max(1, Math.ceil(0.4 * Math.min(ids.length, t.size)));
+      if (c.repId !== target.repId) return false;
+      const here = cellOf(c);
+      return !!here && here.group === at.group && runs.includes(here.repeat);
     });
     return mirrors.sort((a, b) => (a.id === target.id ? -1 : b.id === target.id ? 1 : a.week - b.week));
   }
@@ -8036,8 +8239,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
     const all = await storage.getSchedules();
     const byId = new Map((await storage.getOutlets()).map(o => [o.id, o]));
     const current = all.filter(c => (c.outletIds as string[]).includes(outlet.id));
-    const group = mirrorCells(target, all);
-    const visits = Math.max(1, current.length || Math.min(outlet.visitFrequency ?? 1, group.length));
+    const visits = Math.max(1, current.length || (outlet.visitFrequency ?? 1));
+    const group = mirrorCells(target, all, visits);
     const to = group.slice(0, Math.min(visits, group.length));
     const toIds = new Set(to.map(c => c.id));
     const keepElsewhere = Math.max(0, visits - to.length);
@@ -8118,6 +8321,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         pinnedRoute: JSON.stringify({ repId, week, dayOfWeek } satisfies PinnedRoute),
       });
       const fresh = (await storage.getOutlets()).find(o => o.id === outlet.id)!;
+      // Which days repeat the target is read off the plan's own cycle, not this process's defaults.
+      await restorePlanState();
       const { from, to } = await placeOutletInRoute(fresh, target);
       await storage.flush();
 
@@ -8631,6 +8836,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           Array.from(byZone.values())
         );
         schedules.push(...repSchedules);
+        await breathe();
       }
 
       // Save new schedules

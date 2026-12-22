@@ -19,3 +19,5 @@ bench/data/
 bench/run/
 bench/venv/
 bench/__pycache__/
+bench/osrm/
+bench/scenarios/__pycache__/

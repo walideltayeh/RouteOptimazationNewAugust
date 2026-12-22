@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { chooseHeadcount, classifyChannel, callMinutesFor, guessWorkingWeek, dayMinutes, kthNeighbourKm, legMinutes, travelPerVisit, CHANNEL_CALL_MINUTES } from "../server/rtm";
+import { chooseHeadcount, classifyChannel, callMinutesFor, guessWorkingWeek, dayMinutes, kthNeighbourKm, legMinutes, travelPerVisit, travelFactorAt, DEFAULT_WORKDAY, CHANNEL_CALL_MINUTES } from "../server/rtm";
 import { scorePlan, overlapShare } from "../server/scorecard";
 
 describe("headcount", () => {
@@ -139,6 +139,19 @@ describe("the drive a visit costs, before any route exists", () => {
     expect(t.km[weekly]).toBeLessThan(0.95);
     // The same outlets all monthly: every visit is among all of them.
     expect(travelPerVisit(mixed.map(o => ({ ...o, visitFrequency: 1 }))).km[weekly]).toBeLessThan(0.55);
+  });
+
+  it("counts driving as a road server measured it, by length of drive", () => {
+    // A road server found that hops up to 600 m cost 2.5 times the estimate (one-way streets) and longer drives 1.2 times.
+    const wd = { ...DEFAULT_WORKDAY, travelFactors: [{ km: 0.6, factor: 2.5 }, { km: Infinity, factor: 1.2 }] };
+    expect(travelFactorAt(0.5, wd)).toBe(2.5);
+    expect(travelFactorAt(3, wd)).toBe(1.2);
+    expect(travelFactorAt(3, DEFAULT_WORKDAY)).toBe(1);
+    const near = grid(400, 0.5, () => 2), far = grid(400, 2, () => 2);
+    // 500 m apart: every drive is a short hop. 2 km apart: every drive is a longer one. Kilometres are what they were.
+    expect(travelPerVisit(near, 4, wd).minutes[210]).toBeCloseTo(2.5 * travelPerVisit(near).minutes[210], 6);
+    expect(travelPerVisit(far, 4, wd).minutes[210]).toBeCloseTo(1.2 * travelPerVisit(far).minutes[210], 6);
+    expect(travelPerVisit(near, 4, wd).km[210]).toBeCloseTo(travelPerVisit(near).km[210], 9);
   });
 
   it("times a village an hour from the next at open-road speed, and does not let one stray outlet count without limit", () => {

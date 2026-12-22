@@ -62,6 +62,10 @@ export interface Blueprint {
   call: { avgMinutes: number; source: "file" | "channel" | "assumed" | "mixed" };
   workload: {
     callMinutes: number; travelMinutesPerCall: number; sustainableCallsPerDay: number; dayHoursAtBand: number; shiftHours: number;
+    /** With a road server: what it makes of the straight-line driving estimate in this market, over all visits (1 without one). */
+    travelFactor: number;
+    /** The same by length of drive, as measured (WorkdayModel.travelFactors); null without a road server. */
+    travelFactors: { km: number; factor: number }[] | null;
     /** Minutes a day the plan allows for getting to the first call and back. */
     commuteMinutes: number;
     /** With fixed start and end points: the drive an average day has from them and back. Told to the planner; the plan is not sized on it. */
@@ -136,6 +140,9 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   const weeks = Math.max(1, Math.round((cycleWorkingDays || workingDays.length * 4) / Math.max(1, workingDays.length)));
   const travel = travelPerVisit(pts, weeks, wd);
   const travelMin = monthlyVisits > 0 ? pts.reduce((s, o, i) => s + (o.visitFrequency || 1) * travel.minutes[i], 0) / monthlyVisits : 0;
+  // The same without the road calibration, to say what the road server made of it.
+  const plain = wd.travelFactors ? travelPerVisit(pts, weeks, { ...wd, travelFactors: undefined }) : travel;
+  const plainTravelMin = monthlyVisits > 0 ? pts.reduce((s, o, i) => s + (o.visitFrequency || 1) * plain.minutes[i], 0) / monthlyVisits : 0;
   const productive = wd.shiftMinutes - wd.breakMinutes - wd.commuteMinutes;
   // The most calls a day holds: a day that just fits the shift with the
   // quarter-hour of grace the scorecard gives it. The grace matters now that
@@ -269,6 +276,8 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
     channels: Array.from(chCount.entries()).sort((a, b) => b[1] - a[1]).map(([key, count]) => ({ key, label: CHANNEL_LABELS[key], count, callMinutes: CHANNEL_CALL_MINUTES[key] })),
     call: { avgMinutes: Math.round(callMin * 10) / 10, source: callSource },
     workload: { callMinutes: Math.round(callMin * 10) / 10, travelMinutesPerCall: Math.round(travelMin * 10) / 10, sustainableCallsPerDay: sustainable, dayHoursAtBand: Math.round(dayHours * 10) / 10, shiftHours: wd.shiftMinutes / 60,
+      travelFactor: wd.travelFactors && wd.travelFactors.length > 0 && plainTravelMin > 0 ? Math.round((travelMin / plainTravelMin) * 100) / 100 : 1,
+      travelFactors: wd.travelFactors ?? null,
       commuteMinutes: wd.commuteMinutes, driveFromPoints: driveFromPoints == null ? null : Math.round(driveFromPoints) },
     setup: { workingDays, weekLabel: weekLabel(workingDays), weekSource, cycleMode, cycleWorkingDays, planMonth: saved?.planMonth, monthEdges: saved?.monthEdges, minVisitsPerDay: band[0], maxVisitsPerDay: band[1], bandSource, maxHopKm, distanceMode, balanceBy, balanceReason },
     headcount, checks, body,
