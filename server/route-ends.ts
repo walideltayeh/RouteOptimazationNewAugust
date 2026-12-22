@@ -9,24 +9,13 @@
  * straight lines here; the route builder prices the legs it actually drives
  * by road when a road server is in use.
  */
-import { DEFAULT_WORKDAY, type WorkdayModel, type DayAccess } from "./rtm";
+import { DEFAULT_WORKDAY, legMinutes, type WorkdayModel, type DayAccess } from "./rtm";
 import { haversineKm } from "./road-distance";
 import { samePoint, formatPoint, type GeoPoint, type RepEnds, type RouteEndsSetting } from "@shared/route-ends";
 
-/** The first kilometres of a leg are town driving; the rest is open road. */
-const TOWN_KM = 5;
-const OPEN_ROAD_KMH = 50;
-
-/**
- * Minutes to drive a leg to or from a fixed point: town speed for the
- * first few kilometres, open-road speed beyond. A 3 km hop across town is
- * 7 minutes, the 40 km from a depot in the next city about 55.
- */
-export function legMinutes(km: number, isRoadKm: boolean, wd: WorkdayModel = DEFAULT_WORKDAY): number {
-  const road = Math.max(0, isRoadKm ? km : km * wd.detourFactor);
-  const town = Math.min(road, TOWN_KM);
-  return (town / Math.max(1, wd.speedKmh) + (road - town) / OPEN_ROAD_KMH) * 60;
-}
+// A leg to or from a fixed point is timed like any other drive: town speed
+// for the first kilometres, open road beyond (legMinutes, server/rtm.ts).
+export { legMinutes };
 
 /** A day's fixed legs from their kilometres (or the road server's own minutes when it gave them). */
 export function accessFromLegs(

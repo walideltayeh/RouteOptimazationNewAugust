@@ -84,6 +84,7 @@ export function buildPjpWorkbook(inp: PjpInputs): Buffer {
     const rep = repById.get(c.repId);
     const order = (c.routeOrder && c.routeOrder.length ? c.routeOrder : c.outletIds).map(id => byId.get(id)).filter(Boolean) as PjpOutlet[];
     let prev: PjpOutlet | null = null, km = 0, callMin = 0;
+    const legsKm: number[] = [];
     const push = (row: (string | number | null)[]) => {
       stopRows.push(row);
       const list = stopsByRep.get(c.repId) ?? []; list.push(row); stopsByRep.set(c.repId, list);
@@ -96,7 +97,7 @@ export function buildPjpWorkbook(inp: PjpInputs): Buffer {
     if (ends?.start) push(pointRow("Start", ends.start, null));
     order.forEach((o, i) => {
       const leg = prev ? haversineKm(prev.latitude, prev.longitude, o.latitude, o.longitude) : 0;
-      km += leg;
+      km += leg; if (prev) legsKm.push(leg);
       const call = callMinutesFor(o, 15, true);
       callMin += call;
       const fromStart = i === 0 && ends?.start && fixed?.startKm != null ? r1(fixed.startKm) : null;
@@ -107,7 +108,7 @@ export function buildPjpWorkbook(inp: PjpInputs): Buffer {
     const fixedKm = (fixed?.startKm ?? 0) + (fixed?.endKm ?? 0);
     if (fixed) anyFixed = true;
     const driveKm = (inp.roadKm && c.totalDistance != null ? c.totalDistance : km) + fixedKm;
-    const t = dayMinutes(callMin, km, DEFAULT_WORKDAY, inp.roadKm && c.totalDistance != null ? c.totalDistance : undefined, inp.roadKm ? c.driveMinutes : undefined, fixed?.access);
+    const t = dayMinutes(callMin, km, DEFAULT_WORKDAY, inp.roadKm && c.totalDistance != null ? c.totalDistance : undefined, inp.roadKm ? c.driveMinutes : undefined, fixed?.access, legsKm);
     repDayRows.push([rep?.name ?? c.repId, c.date || "", DAY[c.dayOfWeek] ?? "", c.week, order.length, r1(driveKm), r1(callMin / 60), r1(t.drive / 60), r1(t.total / 60),
       fixed?.startKm != null ? r1(fixed.startKm) : null, fixed?.endKm != null ? r1(fixed.endKm) : null]);
   }

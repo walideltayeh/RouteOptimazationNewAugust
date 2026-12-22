@@ -234,19 +234,34 @@ kilometre.
 - **Data.** Geographic outliers by the real gap between outlets, with towns
   allowed to connect to the market through each other. Channels recognised
   in English and Arabic; call time from the file, else by channel.
-- **Team size.** Workload model (calls x call time + travel between calls,
-  from local outlet density) against the shift; when no whole number of reps
-  fits the band, the nearest one, with an overload weighed more than a light day.
+- **Team size.** Workload model against the shift: calls x call time, plus
+  the drive each visit costs. That drive is estimated before any route
+  exists from the outlets themselves - the distance to an outlet's second
+  nearest neighbour among those seen on the same run (a weekly outlet's
+  fourth visit of the month is measured among weekly outlets only, because
+  only they are on that route), timed like a real leg. On fifteen real
+  outlet lists the forecast day lands within 0.1 hour of the day the plan
+  then builds; the previous estimate (nearest neighbours, capped at 6 km)
+  ran 40 to 65 percent short on travel, and the team it sized worked days
+  over the shift. The team is the fewest reps whose average day fills no
+  more than 96 percent of the shift, which leaves room for the longer days
+  of the month; the most visits a day is what fits a shift plus fifteen
+  minutes. When no whole number of reps fits the band, the nearest one,
+  with an overload weighed more than a light day.
 - **Balancing.** By visit count, or by working time: each outlet weighs its
-  call minutes plus the driving to reach it, scaled so the average outlet is
-  one visit.
+  call minutes plus the driving to reach it (the same per-visit estimate
+  the team is sized on), scaled so the average outlet is one visit.
 - **Territories.** Capacitated assignment solved exactly as a min-cost flow
   (OR-Tools) inside Lloyd iterations with restarts, then compactness swaps,
   cohesion and tour-length polishing and load repair; against it, a
   recursive straight-line partition (36 directions a level, ranked by a
   Beardwood-Halton-Hammersley tour estimate) whose territories cannot
   overlap. Then pocket exchange between reps and a feedback pass from the
-  day cuts.
+  day cuts: reps whose days came out short or over exchange outlets across
+  a border they share and have their days cut again. An exchange is kept
+  only if it leaves those reps with fewer days over the shift, or with as
+  many, no more outlets inside another rep's area and less outside the
+  band; otherwise they get their territories and days back.
 - **Days.** Pieces reachable within the hop limit get their fair share of
   days; each piece is cut by the flow solver (Hilbert curve as fallback),
   village-aware where villages dominate, improved by swaps, recuts and a
@@ -256,7 +271,16 @@ kilometre.
   days, nearest neighbour plus 2-opt beyond).
 - **Weeks.** A day's outlets are shared between alternating weeks by a
   straight cut wherever that keeps both weeks in band and drives no more
-  than 4% further, so the two routes never cross.
+  than 4% further, so the two routes never cross. Frequencies whose weeks
+  nest are cut together: the weekday's ground is halved for weeks 1 and 3
+  against weeks 2 and 4, fortnightly and monthly outlets alike (a monthly
+  outlet counted by the half visit it puts on each), and each half's
+  monthly outlets are then shared between its two weeks. Week 1 is then one
+  corner of the weekday's ground instead of all of it. Cut separately, the
+  fortnightly halves and the monthly quarters followed different lines and
+  the four routes of a weekday lay on top of each other: a third of all
+  stops sat inside another route of the same rep. The joint cut is kept
+  where it drives no more than 2% further and leaves the weeks as even.
 - **Days over the shift.** Once the routes exist the real day is known:
   call minutes, the driving of the stop order, commute and break. While a
   day runs over the shift, an outlet on its border moves to a neighbouring
@@ -275,11 +299,14 @@ kilometre.
   leg over the hop limit costs half as much again, so the order drives a
   little further to avoid a long jump but never weaves between two villages
   to hide one. On real road distances from OSRM when `OSRM_URL` is set.
-- **Driving time.** Straight-line plans time the drive at the average speed
-  of the workday model. With road distances the road server's own travel
-  times are used leg by leg, multiplied by 1.6 for traffic, parking and the
-  walk to the door (`roadTimeFactor` in `server/rtm.ts`); the scorecard says
-  which basis a plan was timed on.
+- **Driving time.** Leg by leg. Straight-line plans take each leg's road
+  distance as 1.3 times the straight line, the first five kilometres at
+  town speed and the rest at open-road speed (`legMinutes` in
+  `server/rtm.ts`), so a day of villages 20 km apart is not timed as if it
+  crawled between them. With road distances the road server's own travel
+  times are used, multiplied by 1.6 for traffic, parking and the walk to
+  the door (`roadTimeFactor`); the scorecard says which basis a plan was
+  timed on.
 - **Same file, same plan.** The route-cost search used to stop after four
   seconds a rep, so a slower machine could return a different plan; it is
   now capped by counted work instead. A slower machine takes longer and
@@ -402,3 +429,13 @@ the blob store, and the app end to end: first-run setup, roles, upload, a
 background optimization, a plan on a budget, lasso edits and their undo,
 exports, and a pinned route move. GitHub Actions runs typecheck, tests and build on every
 push to `main` and every pull request (`.github/workflows/ci.yml`).
+
+**Benchmark.** The tests say the engine does what it was written to do;
+`bench/` asks whether that is any good. It plans fifteen real markets
+(open Overture Maps places: Cairo, Istanbul, Ho Chi Minh City, the whole
+of Portugal, the Canary Islands, rural Iowa and nine more, 43,811 outlets)
+through the app's own API and measures each plan against a
+travelling-salesman local search, a vehicle-routing solver and a
+compactness-first clustering. `bench/run.sh <tag>` runs it for the code as
+it stands; `bench/README.md` has what it found, what was changed for it,
+and what is still weak. Run it before and after any change to the planner.

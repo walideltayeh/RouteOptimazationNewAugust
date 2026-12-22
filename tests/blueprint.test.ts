@@ -38,6 +38,62 @@ describe("blueprint: the last plan's settings", () => {
   });
 });
 
+describe("blueprint: the team is sized on a forecast of the day that holds", () => {
+  // A city of kiosks and supermarkets: calls of 8 and 30 minutes, so days are balanced by working time.
+  const mixed = (n: number, stepKm: number): BlueprintOutlet[] => market(n, stepKm).map((o, i) => ({ ...o, channel: i % 3 === 0 ? "Supermarket" : "Kiosk", visitFrequency: i % 3 === 0 ? 4 : 2 }));
+
+  it("forecasts the drive between calls from how far apart the outlets are", () => {
+    const tight = buildBlueprint({ outlets: market(900, 0.15) }), spread = buildBlueprint({ outlets: market(900, 3) });
+    // 150 m apart: about half a minute a call. 3 km apart: about nine and a half.
+    expect(tight.workload.travelMinutesPerCall).toBeGreaterThan(0.3);
+    expect(tight.workload.travelMinutesPerCall).toBeLessThan(0.7);
+    expect(spread.workload.travelMinutesPerCall).toBeGreaterThan(8.5);
+    expect(spread.workload.travelMinutesPerCall).toBeLessThan(10.5);
+    // Fewer calls fit a day out there, and the team is larger for it.
+    expect(spread.workload.sustainableCallsPerDay).toBeLessThan(tight.workload.sustainableCallsPerDay);
+    expect(spread.headcount.reps).toBeGreaterThan(tight.headcount.reps);
+  });
+
+  it("takes the fewest reps whose average day leaves room in the shift, when days are balanced by working time", () => {
+    const bp = buildBlueprint({ outlets: mixed(1800, 0.2) });
+    expect(bp.setup.balanceBy).toBe("time");
+    const k = bp.headcount.reps, hoursOf = (reps: number) => {
+      const visits = bp.frequency.monthlyVisits / (reps * bp.setup.cycleWorkingDays);
+      return (visits * (bp.workload.callMinutes + bp.workload.travelMinutesPerCall) + 40 + 30) / 60;
+    };
+    // The average day is inside 96% of the eight hours, and one rep fewer would not be (or would be over the visits ceiling).
+    expect(bp.workload.dayHoursAtBand).toBeLessThanOrEqual(0.96 * 8 + 0.05);
+    expect(bp.workload.dayHoursAtBand).toBeGreaterThan(7);
+    expect(hoursOf(k - 1) > 0.96 * 8 - 0.05 || bp.frequency.monthlyVisits / ((k - 1) * bp.setup.cycleWorkingDays) > bp.setup.maxVisitsPerDay).toBe(true);
+    expect(bp.headcount.visitsPerDay).toBeLessThanOrEqual(bp.setup.maxVisitsPerDay);
+    expect(bp.headcount.options.some(o => o.reps === k)).toBe(true);
+  });
+
+  it("keeps to the middle of the visits band when days are balanced by visit count", () => {
+    const bp = buildBlueprint({ outlets: market(1600, 0.15) });
+    expect(bp.setup.balanceBy).toBe("visits");
+    const mid = (bp.setup.minVisitsPerDay + bp.setup.maxVisitsPerDay) / 2, k = bp.headcount.reps;
+    const visits = (reps: number) => bp.frequency.monthlyVisits / (reps * bp.setup.cycleWorkingDays);
+    const off = (reps: number) => Math.abs(visits(reps) - mid);
+    const hours = (reps: number) => (visits(reps) * (bp.workload.callMinutes + bp.workload.travelMinutesPerCall) + 40 + 30) / 60;
+    // Nearest the middle of the band - unless the day of the team one smaller would not leave room in the shift.
+    expect(off(k) <= off(k - 1) + 1e-9 || hours(k - 1) > 0.96 * 8 - 0.05).toBe(true);
+    expect(off(k)).toBeLessThanOrEqual(off(k + 1) + 1e-9);
+    // And it is not walked down to the fewest that fit, as a plan balanced by working time is: one rep fewer still fits this band.
+    const few = buildBlueprint({ outlets: market(1600, 0.15), choice: { balanceBy: "time" } });
+    expect(few.headcount.reps).toBeLessThanOrEqual(k);
+  });
+
+  it("puts the visits ceiling at a day that just fits the shift with its quarter-hour of grace", () => {
+    const bp = buildBlueprint({ outlets: market(900, 0.15) });
+    const perCall = bp.workload.callMinutes + bp.workload.travelMinutesPerCall;
+    expect(bp.setup.bandSource).toBe("workload");
+    expect(bp.setup.maxVisitsPerDay).toBe(bp.workload.sustainableCallsPerDay);
+    expect(bp.workload.sustainableCallsPerDay * perCall).toBeLessThanOrEqual(410 + 15 + perCall * 0.05);
+    expect((bp.workload.sustainableCallsPerDay + 1) * perCall).toBeGreaterThan(410 + 15 - perCall * 0.05);
+  });
+});
+
 describe("blueprint: fixed start and end points change nothing in the plan", () => {
   const city = market(400, 0.15);
   // A market large enough for a team size to move if anything were sized on the drive: 1,600 outlets.

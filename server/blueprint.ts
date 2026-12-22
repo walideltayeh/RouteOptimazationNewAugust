@@ -8,7 +8,7 @@
  * feeds it storage and saved settings, and sends `body` to the optimizer.
  */
 import {
-  chooseHeadcount, classifyChannel, callMinutesFor, guessWorkingWeek, weekLabel, kthNeighbourKm, median, quantile,
+  chooseHeadcount, classifyChannel, callMinutesFor, guessWorkingWeek, weekLabel, kthNeighbourKm, travelPerVisit, median, quantile,
   CHANNEL_LABELS, CHANNEL_CALL_MINUTES, DEFAULT_WORKDAY, type HeadcountChoice, type WorkdayModel, type ChannelKey,
 } from "./rtm";
 import { haversineKm } from "./road-distance";
@@ -81,6 +81,8 @@ export interface Blueprint {
 }
 
 const fmt = (n: number) => n.toLocaleString("en-US");
+/** A day may run this far past the shift before it counts as over it (the scorecard's grace). */
+const GRACE_MINUTES = 15;
 
 export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   const wd = inp.workday ?? DEFAULT_WORKDAY;
@@ -116,14 +118,6 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
     ? pts.reduce((s, o) => s + (o.visitFrequency || 1) * callMinutesFor(o, 15, true), 0) / monthlyVisits
     : 15;
 
-  // Travel between calls: about the distance to the second-nearest outlet,
-  // capped at a long hop, by road, at town speed.
-  const hopCap = 6;
-  const travelKm = nn.length ? nn.reduce((s, d) => s + Math.min(d, hopCap), 0) / nn.length : 0.5;
-  const travelMin = (travelKm * wd.detourFactor / wd.speedKmh) * 60;
-  const productive = wd.shiftMinutes - wd.breakMinutes - wd.commuteMinutes;
-  const sustainable = Math.max(4, Math.floor(productive / Math.max(1, callMin + travelMin)));
-
   // Setup: what the user chose last time wins, unless that plan was for another country.
   const saved = inp.saved ?? null;
   const sameMarket = !saved?.country || !guess.country || saved.country === guess.country;
@@ -131,14 +125,31 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   const chosenWeek = choice?.workingDays?.length ? choice.workingDays : null;
   const workingDays = chosenWeek ?? (saved?.workingDays?.length && sameMarket ? saved.workingDays : guess.days);
   const weekSource: Blueprint["setup"]["weekSource"] = chosenWeek ? "your choice" : saved?.workingDays?.length && sameMarket ? "your last plan" : guess.country ? "usual for the country" : "default";
-  const chosenBand = choice?.minVisitsPerDay && choice?.maxVisitsPerDay ? [Math.min(choice.minVisitsPerDay, choice.maxVisitsPerDay), Math.max(choice.minVisitsPerDay, choice.maxVisitsPerDay)] : null;
-  const savedBand = saved?.minVisitsPerDay && saved?.maxVisitsPerDay && sameMarket && !saved.bandAuto ? [saved.minVisitsPerDay, saved.maxVisitsPerDay] : null;
-  const band = chosenBand ?? savedBand ?? [Math.max(6, Math.round(sustainable * 0.85)), Math.max(8, Math.min(45, sustainable))];
-  const bandSource: Blueprint["setup"]["bandSource"] = chosenBand ? "your choice" : savedBand ? "your last plan" : "workload";
   const cycleMode = saved?.cycleMode && sameMarket && !chosenWeek ? saved.cycleMode : "fixed";
   const cycleWorkingDays = cycleMode === "fixed"
     ? (saved?.cycleWorkingDays && sameMarket && (!chosenWeek || chosenWeek.length === saved.workingDays?.length) ? saved.cycleWorkingDays : workingDays.length * 4)
     : (saved?.cycleWorkingDays ?? workingDays.length * 4);
+
+  // Travel between calls, outlet by outlet: the drive from a neighbour that
+  // is visited the same week, town speed across town and open road between
+  // towns (travelPerVisit, server/rtm.ts). Visit-weighted, like the call.
+  const weeks = Math.max(1, Math.round((cycleWorkingDays || workingDays.length * 4) / Math.max(1, workingDays.length)));
+  const travel = travelPerVisit(pts, weeks, wd);
+  const travelMin = monthlyVisits > 0 ? pts.reduce((s, o, i) => s + (o.visitFrequency || 1) * travel.minutes[i], 0) / monthlyVisits : 0;
+  const productive = wd.shiftMinutes - wd.breakMinutes - wd.commuteMinutes;
+  // The most calls a day holds: a day that just fits the shift with the
+  // quarter-hour of grace the scorecard gives it. The grace matters now that
+  // the driving is forecast as it is: without it the ceiling sits a call
+  // lower, the average day of a well-sized team is right under it, and the
+  // days have no room to follow the map - they come out as leftovers swept
+  // from all over the territory (Cairo: 13% of stops inside another route,
+  // against 3% with the room).
+  const sustainable = Math.max(4, Math.floor((productive + GRACE_MINUTES) / Math.max(1, callMin + travelMin)));
+
+  const chosenBand = choice?.minVisitsPerDay && choice?.maxVisitsPerDay ? [Math.min(choice.minVisitsPerDay, choice.maxVisitsPerDay), Math.max(choice.minVisitsPerDay, choice.maxVisitsPerDay)] : null;
+  const savedBand = saved?.minVisitsPerDay && saved?.maxVisitsPerDay && sameMarket && !saved.bandAuto ? [saved.minVisitsPerDay, saved.maxVisitsPerDay] : null;
+  const band = chosenBand ?? savedBand ?? [Math.max(6, Math.round(sustainable * 0.85)), Math.max(8, Math.min(45, sustainable))];
+  const bandSource: Blueprint["setup"]["bandSource"] = chosenBand ? "your choice" : savedBand ? "your last plan" : "workload";
   const p75 = quantile(kthNeighbourKm(pts, 3), 0.75);
   const maxHopKm = choice?.maxHopKm && choice.maxHopKm > 0 ? choice.maxHopKm : saved?.maxHopKm && sameMarket && !saved.hopAuto ? saved.maxHopKm : p75 > 1.5 ? 8 : 4;
   const distanceMode: "road" | "haversine" = inp.roadServer ? "road" : "haversine";
@@ -147,7 +158,7 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
   // matter: a 30-minute supermarket next to an 8-minute kiosk, or villages
   // whose next call is several kilometres away. Spread measured as the
   // visit-weighted coefficient of variation of call + travel minutes.
-  const perVisit = pts.map((o, i) => callMinutesFor(o, 15, true) + (Math.min(nn[i] ?? 0, hopCap) * wd.detourFactor / wd.speedKmh) * 60);
+  const perVisit = pts.map((o, i) => callMinutesFor(o, 15, true) + travel.minutes[i]);
   const wSum = pts.reduce((s, o) => s + (o.visitFrequency || 1), 0) || 1;
   const wMean = pts.reduce((s, o, i) => s + (o.visitFrequency || 1) * perVisit[i], 0) / wSum;
   const wVar = pts.reduce((s, o, i) => s + (o.visitFrequency || 1) * (perVisit[i] - wMean) ** 2, 0) / wSum;
@@ -159,20 +170,43 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
     ? `Work per visit varies a lot here (from ${Math.round(quantile(perVisit, 0.1))} to ${Math.round(quantile(perVisit, 0.9))} minutes), so days are balanced by working time: a day of large stores or far-apart villages gets fewer calls.`
     : `Work per visit is similar across outlets (${Math.round(wMean)} minutes on average), so days are balanced by visit count.`;
 
-  const headcount = chooseHeadcount(monthlyVisits, cycleWorkingDays || workingDays.length * 4, band[0], band[1]);
-  // Then against the shift: a team size whose average day would run past
-  // 95% of the shift gets one more rep, if one more still fits the band.
-  // Visits alone put Lebanon at 8 reps and 7.8-hour days; 9 is 7.0 hours.
-  const hoursAt = (k: number) => ((monthlyVisits / (k * (cycleWorkingDays || workingDays.length * 4))) * (callMin + travelMin) + wd.commuteMinutes + wd.breakMinutes) / 60;
-  while (hoursAt(headcount.reps) > 0.95 * wd.shiftMinutes / 60) {
-    const next = headcount.options.find(o => o.reps === headcount.reps + 1) ?? null;
-    const perDayNext = monthlyVisits / ((headcount.reps + 1) * (cycleWorkingDays || workingDays.length * 4));
-    if (perDayNext < band[0] * 0.9) break;
-    headcount.reason = `${headcount.reps + 1} reps: with ${headcount.reps} the average day would be ${hoursAt(headcount.reps).toFixed(1)} hours of an ${wd.shiftMinutes / 60}-hour shift; ${headcount.reps + 1} gives ${hoursAt(headcount.reps + 1).toFixed(1)} hours and ${perDayNext.toFixed(1)} visits a day.`;
-    headcount.reps += 1;
-    headcount.visitsPerDay = Math.round(perDayNext * 10) / 10;
-    headcount.fits = next ? next.fits : perDayNext >= band[0] && perDayNext <= band[1];
-    if (!headcount.options.some(o => o.reps === headcount.reps)) headcount.options.push({ reps: headcount.reps, visitsPerDay: headcount.visitsPerDay, fits: headcount.fits });
+  const slots = cycleWorkingDays || workingDays.length * 4;
+  const headcount = chooseHeadcount(monthlyVisits, slots, band[0], band[1]);
+  // Then against the shift. The forecast of a day's length holds - on
+  // fifteen real markets it came within six minutes of the average day of
+  // the plan that was then built - so the team can be sized on it. Days of
+  // a plan come out within about half an hour of each other, so an average
+  // day of 96% of the shift keeps the longest inside its quarter-hour of
+  // grace: on those markets, plans at 7.7 hours had 0.3% of days over.
+  const FILL = 0.96, shiftHours = wd.shiftMinutes / 60;
+  const hoursAt = (k: number) => ((monthlyVisits / (k * slots)) * (callMin + travelMin) + wd.commuteMinutes + wd.breakMinutes) / 60;
+  const perDayAt = (k: number) => monthlyVisits / (k * slots);
+  const setTeam = (k: number, reason: string) => {
+    const perDay = perDayAt(k);
+    headcount.reason = reason; headcount.reps = k; headcount.visitsPerDay = Math.round(perDay * 10) / 10;
+    headcount.fits = perDay >= band[0] - 1e-9 && perDay <= band[1] + 1e-9;
+    if (!headcount.options.some(o => o.reps === k)) { headcount.options.push({ reps: k, visitsPerDay: headcount.visitsPerDay, fits: headcount.fits }); headcount.options.sort((x, y) => x.reps - y.reps); }
+  };
+  // A team whose average day would run past that gets one more rep, if one
+  // more still fits the band. Visits alone put Lebanon at 8 reps and
+  // 7.8-hour days; 9 is 7.0 hours. A small team has no in-between - Lagos
+  // is 8.1 hours for three reps and 6.4 for four - and there the shift
+  // decides, not the band: three reps had a quarter of their days over it.
+  while (hoursAt(headcount.reps) > FILL * shiftHours) {
+    const k = headcount.reps;
+    if (perDayAt(k + 1) < band[0] * 0.9 && hoursAt(k) <= shiftHours) break;
+    setTeam(k + 1, `${k + 1} reps: with ${k} the average day would be ${hoursAt(k).toFixed(1)} hours of an ${shiftHours}-hour shift; ${k + 1} gives ${hoursAt(k + 1).toFixed(1)} hours and ${perDayAt(k + 1).toFixed(1)} visits a day.`);
+  }
+  // And where days are balanced by working time, the fewest reps that still
+  // fit are the team: aiming for the middle of the visits band left Cairo's
+  // fourteen reps with 7.2-hour days where thirteen fill 7.7 of the eight.
+  // (Balanced by visit count, the middle stays: every day has to land
+  // inside the band, so the average needs room on both sides.)
+  while (balanceBy === "time" && headcount.reps > 1) {
+    const k = headcount.reps - 1;
+    if (perDayAt(k) > band[1] + 1e-9 || hoursAt(k) > FILL * shiftHours) break;
+    setTeam(k, `${k} reps: the fewest whose average day, ${hoursAt(k).toFixed(1)} hours and ${perDayAt(k).toFixed(1)} visits, leaves room in the ${shiftHours}-hour shift for the longer days` +
+      (k > 1 && perDayAt(k - 1) <= band[1] + 1e-9 ? `; ${k - 1} would run ${hoursAt(k - 1).toFixed(1)} hours.` : "."));
   }
   const dayHours = hoursAt(headcount.reps);
 
@@ -209,11 +243,10 @@ export function buildBlueprint(inp: BlueprintInputs): Blueprint {
     driveFromPoints = total > 0 ? pts.reduce((s, o, i) => s + work[i] * Math.max(0, inp.access!(o)), 0) / total : wd.commuteMinutes;
     const extra = driveFromPoints - wd.commuteMinutes;
     if (extra >= 20) {
-      const shiftHours = wd.shiftMinutes / 60;
       const withDrive = (k: number) => hoursAt(k) + extra / 60;
       let enough = 0;
       if (withDrive(headcount.reps) > shiftHours) {
-        for (let k = headcount.reps + 1; k <= headcount.reps * 3 && !enough; k++) if (withDrive(k) <= 0.95 * shiftHours) enough = k;
+        for (let k = headcount.reps + 1; k <= headcount.reps * 3 && !enough; k++) if (withDrive(k) <= FILL * shiftHours) enough = k;
       }
       checks.push({ id: "commute", status: "warn",
         title: `From the start and end points, getting to the first call and back takes about ${Math.round(driveFromPoints)} minutes of an average day; the plan allows ${wd.commuteMinutes}.`,
