@@ -806,3 +806,67 @@ describe("start and end points: one depot for the team, a rep's own, or nothing 
   });
 });
 
+describe("the weeks of a weekday: fortnightly halves and monthly quarters cut along the same lines", () => {
+  it("visits a monthly outlet in a week when the fortnightly outlets round it are visited too", async () => {
+    // One town four kilometres across, 420 outlets mixed evenly on the ground: a third monthly, half fortnightly, a sixth weekly.
+    const lines = ["Outlet Code,Outlet Name,Latitude,Longitude,VF"];
+    let seed = 41; const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
+    for (let i = 0; i < 420; i++) lines.push(`M${i},Shop ${i},${(33.50 + rnd() * 0.036).toFixed(6)},${(36.28 + rnd() * 0.043).toFixed(6)},${i % 6 === 0 ? 4 : i % 2 === 1 ? 2 : 1}`);
+    const form = new FormData();
+    form.append("file", new Blob([lines.join("\n")], { type: "text/csv" }), "mixed frequencies.csv");
+    expect((await call("planner", "POST", "/api/upload", undefined, form)).status).toBe(200);
+    // The setup spelled out, so the plans built earlier in this file leave nothing behind in it: two reps, a six-day week, four weeks.
+    const started = await call("planner", "POST", "/api/rtm/autopilot", { overrides: {
+      reps: 2, workingDays: [6, 7, 1, 2, 3, 4], workingDaysPerWeek: 6, cycleMode: "fixed", cycleWorkingDays: 24, minVisitsPerDay: 19, maxVisitsPerDay: 23, maxHopKm: 4, balanceBy: "time",
+    } });
+    expect(started.status).toBe(202);
+    let job: any;
+    for (let i = 0; i < 1200; i++) {
+      job = (await call("planner", "GET", `/api/jobs/${started.data.jobId}`)).data;
+      if (job.status === "done" || job.status === "failed") break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    expect(job.status).toBe("done");
+
+    const outlets = new Map(((await call("viewer", "GET", "/api/outlets")).data as any[]).map(o => [o.id, o]));
+    const schedules = (await call("viewer", "GET", "/api/schedules")).data as any[];
+    const weekdays = new Map<string, Map<number, string[]>>();
+    for (const s of schedules) {
+      const key = `${s.repId}:${s.dayOfWeek}`;
+      if (!weekdays.has(key)) weekdays.set(key, new Map());
+      weekdays.get(key)!.set(s.week, s.outletIds as string[]);
+    }
+    const km = (a: any, b: any) => Math.hypot((a.latitude - b.latitude) * 111, (a.longitude - b.longitude) * 92.6);
+    let near = 0, monthly = 0;
+    weekdays.forEach(weeks => {
+      if (weeks.size < 4) return;
+      const fortnightly = (week: number) => (weeks.get(week) ?? []).map(id => outlets.get(id)).filter(o => o && o.visitFrequency === 2);
+      const halves = [fortnightly(1), fortnightly(2)];              // seen in weeks 1 and 3, and in weeks 2 and 4
+      if (halves[0].length < 3 || halves[1].length < 3) return;
+      for (const [week, ids] of Array.from(weeks.entries())) {
+        const own = halves[(week - 1) % 2], other = halves[week % 2];
+        for (const o of ids.map(id => outlets.get(id)).filter(o => o && o.visitFrequency === 1)) {
+          monthly++;
+          if (Math.min(...own.map((f: any) => km(o, f))) <= Math.min(...other.map((f: any) => km(o, f)))) near++;
+        }
+      }
+    });
+    // Cut each frequency on its own and a monthly outlet is as likely to fall in the other half's week as in its own:
+    // 44% on this list, with 22% of stops inside another route of the same rep. Cut together: 76%, and 6%.
+    expect(monthly).toBeGreaterThan(80);
+    expect(near / monthly).toBeGreaterThan(0.62);
+    // And the routes of a weekday no longer lie on top of each other.
+    const sc = (await call("viewer", "GET", "/api/plan/scorecard")).data;
+    expect(sc.kpis.routeOverlapPct).toBeLessThan(13);
+    // Nor do the two reps' territories: whatever the reps exchanged after their days were cut, neither holds an outlet inside the other's area.
+    expect(sc.kpis.territoryOverlapPct).toBeLessThanOrEqual(1);
+    // Every outlet still gets exactly its visits, on one weekday.
+    const seen = new Map<string, { week: number; day: number }[]>();
+    for (const s of schedules) for (const id of s.outletIds as string[]) seen.set(id, [...(seen.get(id) ?? []), { week: s.week, day: s.dayOfWeek }]);
+    for (const [id, o] of Array.from(outlets.entries())) {
+      if (!o.repId) continue;
+      expect(seen.get(id)?.length, o.name).toBe(o.visitFrequency);
+      expect(new Set(seen.get(id)!.map(v => v.day)).size, o.name).toBe(1);
+    }
+  }, 240_000);
+});

@@ -12,3 +12,10 @@ data/
 # Downloads the geodata build scripts keep between runs
 .places-cache/
 .population-cache/
+
+# Benchmark: downloaded places, outlet lists built from them, and the plans of each run
+bench/raw/
+bench/data/
+bench/run/
+bench/venv/
+bench/__pycache__/

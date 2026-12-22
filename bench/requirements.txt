@@ -1,0 +1,4 @@
+pyarrow
+requests
+numpy
+ortools

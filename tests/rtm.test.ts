@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { chooseHeadcount, classifyChannel, callMinutesFor, guessWorkingWeek, dayMinutes, kthNeighbourKm, CHANNEL_CALL_MINUTES } from "../server/rtm";
+import { chooseHeadcount, classifyChannel, callMinutesFor, guessWorkingWeek, dayMinutes, kthNeighbourKm, legMinutes, travelPerVisit, CHANNEL_CALL_MINUTES } from "../server/rtm";
 import { scorePlan, overlapShare } from "../server/scorecard";
 
 describe("headcount", () => {
@@ -20,6 +20,14 @@ describe("headcount", () => {
   it("prefers a slightly light day to an overloaded one at equal distance", () => {
     // 2,300 visits, 24 days, 25-30: 3 reps = 31.9 (6% over), 4 reps = 24.0 (4% under).
     expect(chooseHeadcount(2300, 24, 25, 30).reps).toBe(4);
+  });
+  it("does not say one rep fits the band when the list is too small to fill a rep's days", () => {
+    // 60 outlets, 76 visits a month over 24 days: 3.2 a day against a floor of 13.
+    const h = chooseHeadcount(76, 24, 13, 15);
+    expect(h.reps).toBe(1);
+    expect(h.fits).toBe(false);
+    expect(h.reason).toMatch(/not enough work/);
+    expect(h.reason).not.toMatch(/keeps every day inside/);
   });
 });
 
@@ -70,6 +78,79 @@ describe("workday minutes", () => {
     for (const x of d) { expect(x).toBeGreaterThan(0.08); expect(x).toBeLessThan(0.12); }
     const lone = kthNeighbourKm([...pts, { latitude: 33.6, longitude: 36.3 }], 1);
     expect(lone[100]).toBeGreaterThan(9);
+  });
+});
+
+describe("driving, leg by leg", () => {
+  it("times a hop across town at town speed and the road between towns at open-road speed", () => {
+    // 3 km in a straight line is 3.9 km by road at 25 km/h.
+    expect(legMinutes(3, false)).toBeCloseTo(9.4, 1);
+    // 30 km: the first 5 road-km at 25 km/h, the other 34 at 50 km/h - not the hour and a half town speed makes of it.
+    expect(legMinutes(30, false)).toBeCloseTo(12 + 40.8, 1);
+    expect(legMinutes(30, false)).toBeLessThan((30 * 1.3 / 25) * 60 * 0.6);
+    // Road kilometres are taken as they are.
+    expect(legMinutes(5, true)).toBeCloseTo(12, 5);
+  });
+
+  it("times a day on its own legs when it has them", () => {
+    // Twenty calls 300 m apart in one town, then one drive of 30 km to the next.
+    const legs = [...Array.from({ length: 19 }, () => 0.3), 30];
+    const km = legs.reduce((a, b) => a + b, 0);
+    const flat = dayMinutes(300, km), byLeg = dayMinutes(300, km, undefined, undefined, undefined, null, legs);
+    expect(flat.between).toBeCloseTo((km * 1.3 / 25) * 60, 5);
+    expect(byLeg.between).toBeCloseTo(19 * legMinutes(0.3, false) + legMinutes(30, false), 5);
+    expect(byLeg.between).toBeLessThan(flat.between - 40);
+    // In town the two agree: nothing there is open road.
+    const town = Array.from({ length: 20 }, () => 0.3);
+    expect(dayMinutes(300, 6, undefined, undefined, undefined, null, town).total).toBeCloseTo(dayMinutes(300, 6).total, 5);
+    // A road server's own time still wins.
+    expect(dayMinutes(300, km, undefined, 40, 30, null, legs).between).toBeCloseTo(30 * 1.6, 5);
+  });
+});
+
+describe("the drive a visit costs, before any route exists", () => {
+  // Outlets on a grid, `step` km apart, around 30N 40E.
+  const grid = (n: number, step: number, vf: (i: number) => number) => {
+    const side = Math.ceil(Math.sqrt(n));
+    return Array.from({ length: n }, (_, i) => ({ latitude: 30 + (Math.floor(i / side) * step) / 111, longitude: 40 + ((i % side) * step) / 96.3, visitFrequency: vf(i) }));
+  };
+
+  it("is the distance to a neighbour visited the same week", () => {
+    const t = travelPerVisit(grid(400, 0.5, () => 2));
+    const mid = t.km[210];
+    expect(mid).toBeGreaterThan(0.45);
+    expect(mid).toBeLessThan(0.55);
+    expect(t.minutes[210]).toBeCloseTo(legMinutes(mid, false), 5);
+    // Twice as far apart, twice the drive.
+    expect(travelPerVisit(grid(400, 1.0, () => 2)).km[210]).toBeCloseTo(2 * mid, 1);
+  });
+
+  it("counts a weekly outlet's extra visits among the outlets that are also visited then", () => {
+    // One outlet in four is weekly, the rest monthly: on three weeks of four the weekly ones are visited alone, and they are 1 km apart, not 500 m.
+    const side = 20, mixed = grid(400, 0.5, i => ((Math.floor(i / side) % 2 === 0 && (i % side) % 2 === 0) ? 4 : 1));
+    const t = travelPerVisit(mixed);
+    const weekly = 210 - (210 % side % 2) - (Math.floor(210 / side) % 2) * side, monthly = weekly + 1;
+    expect(mixed[weekly].visitFrequency).toBe(4);
+    expect(mixed[monthly].visitFrequency).toBe(1);
+    expect(t.km[monthly]).toBeGreaterThan(0.45);
+    expect(t.km[monthly]).toBeLessThan(0.55);
+    // (0.5 + 1 + 1 + 1) / 4
+    expect(t.km[weekly]).toBeGreaterThan(0.8);
+    expect(t.km[weekly]).toBeLessThan(0.95);
+    // The same outlets all monthly: every visit is among all of them.
+    expect(travelPerVisit(mixed.map(o => ({ ...o, visitFrequency: 1 }))).km[weekly]).toBeLessThan(0.55);
+  });
+
+  it("times a village an hour from the next at open-road speed, and does not let one stray outlet count without limit", () => {
+    // Two villages of five outlets, 25 km apart: within a village the drive is short.
+    const village = (lat: number) => Array.from({ length: 5 }, (_, i) => ({ latitude: lat + i * 0.001, longitude: 40, visitFrequency: 2 }));
+    const far = { latitude: 33, longitude: 40, visitFrequency: 2 };       // 300 km from everything
+    const t = travelPerVisit([...village(30), ...village(30.225), far]);
+    expect(t.km[2]).toBeLessThan(0.3);
+    expect(t.km[10]).toBe(40);
+    expect(t.minutes[10]).toBeCloseTo(legMinutes(40, false), 5);
+    expect(travelPerVisit([]).km).toEqual([]);
+    expect(travelPerVisit([far]).km).toEqual([0]);
   });
 });
 

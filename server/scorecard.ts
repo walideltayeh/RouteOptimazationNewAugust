@@ -183,7 +183,7 @@ export function scorePlan(inp: ScoreInputs): Scorecard {
     const callMin = order.reduce((s, o) => s + callMinutesFor(o, 15, inp.callTimeIsReal !== false), 0);
     const fixed = order.length > 0 ? c.fixed ?? null : null;
     const fixedKm = (fixed?.startKm ?? 0) + (fixed?.endKm ?? 0);
-    const t = dayMinutes(callMin, straight, wd, roadKm, inp.roadKm ? c.driveMinutes : undefined, fixed?.access);
+    const t = dayMinutes(callMin, straight, wd, roadKm, inp.roadKm ? c.driveMinutes : undefined, fixed?.access, legs);
     return { cell: c, visits: c.outletIds.length, legs, km: (roadKm ?? straight) + fixedKm, drive: t.drive, total: t.total, callMin,
       timed: inp.roadKm === true && c.driveMinutes != null, fixed: !!fixed, fixedKm, fixedMinutes: t.access };
   });

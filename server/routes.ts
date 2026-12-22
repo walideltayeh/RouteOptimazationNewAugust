@@ -8,7 +8,7 @@ import { loadBlob, saveBlob, deleteBlob } from "./persist";
 import { isAdminConfigured, verifyAdmin, adminCredentialSource } from "./admin-credentials";
 import { solveBalancedGroups } from "./balanced-solver";
 import { detectGeoOutliers, type GeoOutlier } from "./geo-outliers";
-import { classifyChannel, callMinutesFor, chooseHeadcount, kthNeighbourKm, DEFAULT_WORKDAY, dayMinutes, guessWorkingWeek, median, type DayAccess } from "./rtm";
+import { classifyChannel, callMinutesFor, chooseHeadcount, kthNeighbourKm, travelPerVisit, DEFAULT_WORKDAY, dayMinutes, guessWorkingWeek, median, type DayAccess } from "./rtm";
 import { cleanRouteEnds, repsNamed, describeEnds, samePoint, formatPoint, type RepEnds, type RouteEndsSetting } from "@shared/route-ends";
 import { accessByOutlet, accessFromLegs, anchorsOf, assignEnds, checkRouteEnds } from "./route-ends";
 import type { RouteEnds as StopAnchors } from "./route-order";
@@ -275,6 +275,13 @@ function routeRoadMinutes(stops: Outlet[]): number | null {
     total += m;
   }
   return Math.round(total * 10) / 10;
+}
+
+/** The straight-line kilometres between consecutive stops: what a day's driving is timed on when no road server gave a time. */
+function straightLegs(stops: { latitude: number; longitude: number }[]): number[] {
+  const legs: number[] = [];
+  for (let i = 1; i < stops.length; i++) legs.push(haversineDistance(stops[i - 1].latitude, stops[i - 1].longitude, stops[i].latitude, stops[i].longitude));
+  return legs;
 }
 
 // The order a day's stops are driven in (server/route-order.ts), on the
@@ -2723,10 +2730,10 @@ let balanceBy: 'visits' | 'time' = 'visits';
 let workloadMean = 0;
 const workloadWeight = new Map<string, number>();
 const wOf = (o: { id: string }) => (balanceBy === 'time' ? workloadWeight.get(o.id) ?? 1 : 1);
-/** Minutes a visit takes in the outlet and getting to it from its neighbours. */
+/** Minutes a visit takes in the outlet and getting to it from a neighbour visited the same week (travelPerVisit, server/rtm.ts). */
 function visitMinutes(outlets: Outlet[]): number[] {
-  const nn = kthNeighbourKm(outlets, 2);
-  return outlets.map((o, i) => callMinutesFor(o, 15, true) + (Math.min(nn[i], 6) * DEFAULT_WORKDAY.detourFactor / DEFAULT_WORKDAY.speedKmh) * 60);
+  const travel = travelPerVisit(outlets, cycleShape(workingWeek.length || 5).repeats);
+  return outlets.map((o, i) => callMinutesFor(o, 15, true) + travel.minutes[i]);
 }
 /** Sets the weights for a full run: the mean is taken over the whole universe and kept for rebuilds. */
 function prepareWorkloadWeights(outlets: Outlet[]) {
@@ -3355,6 +3362,10 @@ async function buildAnchorAwareSchedulesFromZones(rep: Rep, zoneGroups: Outlet[]
 // the rep's core can use, and a pocket's overflow cannot be shed.
 let pocketGroups = new Set<number>();
 const pocketCellsByRep = new Map<string, Set<string>>();
+// Days still over the shift in each rep's month as it was last built, and the
+// longest of them in minutes. The territory feedback pass reads this too: a
+// re-cut that fills a short day by pushing another over the shift is undone.
+const monthShiftByRep = new Map<string, { over: number; longest: number }>();
 
 function scheduleFromDailyClusters(rep: Rep, dailyClusters: Outlet[][], repOutlets: Outlet[]): InsertSchedule[] {
   const { repeats, dayGroups } = cycleShape(workingWeek.length || rep.workingDaysPerWeek || 5);
@@ -3464,8 +3475,13 @@ function scheduleFromDailyClusters(rep: Rep, dailyClusters: Outlet[][], repOutle
   // These buckets ARE the actual day-routes the rep drives, so the tour-length
   // polish belongs here as well as at the day-group level above: polishing the
   // group only shapes the pool that the weeks are then drawn from.
-  const oneVisit = unitLoad(o => wOf(o));
-  const splitWeeks = (pool: Outlet[], buckets: number): Outlet[][] => {
+  // `weight` is each outlet's load on one of the weeks being cut: its own
+  // weight, except where two frequencies are cut together (see below).
+  type Weight = (o: Outlet) => number;
+  const ownWeight: Weight = o => wOf(o);
+  const splitWeeks = (pool: Outlet[], buckets: number, weight: Weight = ownWeight): Outlet[][] => {
+    if (buckets <= 1) return [pool.slice()];
+    const wOf = weight;
     // Whole villages per week where they fit: a village of 15 in a day of
     // 39 goes to one week, not 8 and 7 across both.
     const weekMean = pool.reduce((s, o) => s + wOf(o), 0) / Math.max(1, buckets);
@@ -3483,9 +3499,9 @@ function scheduleFromDailyClusters(rep: Rep, dailyClusters: Outlet[][], repOutle
     const inBand = (gs: Outlet[][]) => gs.every(g => loadW(g) >= wLo && loadW(g) <= wHi);
     const better = (cand: Outlet[][], cur: Outlet[][], slack: number) =>
       inBand(cand) !== inBand(cur) ? inBand(cand) : kmOf(cand) <= kmOf(cur) * slack + 0.2;
-    let best = splitWeekUnits(pool, buckets);
+    let best = splitWeekUnits(pool, buckets, 0.02, weight);
     if (blocksW.blocks > 0 && blocksW.units.length >= 3 * buckets && shareW >= 0.4) {
-      const byVillage = repairLoads(blocksW.expand(splitWeekUnits(blocksW.units, buckets, 0.12)), o => wOf(o), wb, maxHopKm);
+      const byVillage = repairLoads(blocksW.expand(splitWeekUnits(blocksW.units, buckets, 0.12, weight)), o => wOf(o), wb, maxHopKm);
       if (better(byVillage, best, 1.05)) best = byVillage;
     }
     // Weeks of the same weekday are cut by straight lines when that drives
@@ -3501,7 +3517,8 @@ function scheduleFromDailyClusters(rep: Rep, dailyClusters: Outlet[][], repOutle
   const weekBand = (mean: number, atLeast: number = 0.02): Band => dayVisitsMin > 0 && dayVisitsMax > 0 && mean > 0
     ? { below: roomBelow(mean, atLeast), above: roomAbove(mean, atLeast) }
     : Math.max(0.05, atLeast);
-  const splitWeekUnits = (pool: Outlet[], buckets: number, atLeast: number = 0.02) => {
+  const splitWeekUnits = (pool: Outlet[], buckets: number, atLeast: number = 0.02, weight: Weight = ownWeight) => {
+    const oneVisit = unitLoad(weight);
     const band = weekBand(pool.reduce((s, o) => s + oneVisit(o), 0) / Math.max(1, buckets), atLeast);
     return repairLoads(
       polishByTourLength(growBalancedRegions(pool, buckets, oneVisit), oneVisit, band, 4, maxHopKm),
@@ -3515,18 +3532,85 @@ function scheduleFromDailyClusters(rep: Rep, dailyClusters: Outlet[][], repOutle
   // Band by how many of this group's runs the outlet is due on - 1..repeats -
   // not by its raw visit frequency, so an outlet that split across two groups
   // is banded by the share this group owes it.
-  const bandedByGroup: { visits: number; buckets: Outlet[][] }[][] = [];
+  //
+  // The frequencies are cut together where their weeks nest. On a four-week
+  // cycle a fortnightly outlet is seen in weeks 1 and 3 or in weeks 2 and 4,
+  // and a monthly one in a single week. Cut each on its own and week 1 is
+  // the northern half of the fortnightly outlets plus whichever quarter of
+  // the monthly ones fell to it - anywhere on the day's ground - so every
+  // week's route covers all of it, and the four routes of a weekday lie on
+  // top of each other. Cut together, the day's ground is first halved for
+  // weeks 1 and 3 against weeks 2 and 4, each outlet counted by what it
+  // puts on one week (a monthly outlet by half), and the monthly outlets of
+  // each half are then shared between that half's two weeks. Week 1 is then
+  // one half of the ground. On real outlet lists with all three frequencies
+  // that is 4 to 9 percent less driving, and the weekday's routes no longer
+  // cross. It is kept only where the month is shorter for it.
+  type Banded = { visits: number; buckets: Outlet[][] }[];
+  const runsOfDay = (banded: Banded): Outlet[][] => Array.from({ length: repeats }, (_, r) => {
+    const run: Outlet[] = [];
+    for (const band of banded) band.buckets.forEach((bucket, i) => { if (repeatsForBucket(band.visits, repeats, i).includes(r + 1)) run.push(...bucket); });
+    return run;
+  });
+  const monthOf = (banded: Banded) => {
+    const runs = runsOfDay(banded).filter(g => g.length > 0);
+    const loads = runs.map(g => g.reduce((s, o) => s + wOf(o), 0));
+    const mean = loads.reduce((a, b) => a + b, 0) / Math.max(1, loads.length);
+    return { km: runs.reduce((s, g) => s + tourLength(g), 0), spread: mean > 0 ? (Math.max(...loads) - Math.min(...loads)) / mean : 0 };
+  };
+  const splitTogether = (pools: Map<number, Outlet[]>): Banded | null => {
+    // The frequencies whose weeks nest: each one's buckets are whole groups of the next one's.
+    const chain: { v: number; buckets: number }[] = [];
+    Array.from(pools.keys()).filter(v => v < repeats && repeats % v === 0 && (pools.get(v)?.length ?? 0) > 0)
+      .map(v => ({ v, buckets: repeats / v })).sort((a, b) => a.buckets - b.buckets)
+      .forEach(b => { if (chain.length === 0 || b.buckets % chain[chain.length - 1].buckets === 0) chain.push(b); });
+    if (chain.length < 2) return null;
+    const out = new Map<number, Outlet[][]>(chain.map(b => [b.v, Array.from({ length: b.buckets }, () => [] as Outlet[])]));
+    const levelOf = new Map<string, number>();
+    chain.forEach((b, l) => { for (const o of pools.get(b.v)!) levelOf.set(o.id, l); });
+    // `inside` is the ground of the weeks `base`, `base + step`, ...; cut it for frequency `level` and go on into each part.
+    const cut = (level: number, inside: Outlet[], base: number, step: number): boolean => {
+      if (level >= chain.length || inside.length === 0) return true;
+      const here = chain[level], parts = here.buckets / step;
+      const weight: Weight = o => wOf(o) * (here.buckets / chain[levelOf.get(o.id)!].buckets);
+      const sides = parts > 1 ? splitWeeks(inside, parts, weight) : [inside];
+      if (sides.length !== parts) return false;
+      for (let j = 0; j < parts; j++) {
+        const bucket = base + j * step;
+        for (const o of sides[j]) if (levelOf.get(o.id) === level) out.get(here.v)![bucket].push(o);
+        if (!cut(level + 1, sides[j].filter(o => levelOf.get(o.id)! > level), bucket, here.buckets)) return false;
+      }
+      return true;
+    };
+    if (!cut(0, chain.flatMap(b => pools.get(b.v)!), 0, 1)) return null;
+    return Array.from(out.entries()).map(([visits, buckets]) => ({ visits, buckets }));
+  };
+  const bandedByGroup: Banded[] = [];
+  let alignedDays = 0, alignedSavedKm = 0;
   for (let d = 0; d < dayGroups; d++) {
     const dayOutlets = groupsOf[d];
-    const banded: { visits: number; buckets: Outlet[][] }[] = [];
+    let banded: Banded = [];
     if (dayOutlets.length > 0) {
+      const pools = new Map<number, Outlet[]>();
+      for (let v = 1; v <= repeats; v++) pools.set(v, dayOutlets.filter(o => (visitsHere.get(`${d}:${o.id}`) ?? 1) === v));
       for (let v = 1; v <= repeats; v++) {
-        const pool = dayOutlets.filter(o => (visitsHere.get(`${d}:${o.id}`) ?? 1) === v);
+        const pool = pools.get(v)!;
         banded.push({ visits: v, buckets: pool.length > 0 ? splitWeeks(pool, bucketsForFrequency(v, repeats)) : [] });
+      }
+      const together = splitTogether(pools);
+      if (together) {
+        const cut = new Map(together.map(b => [b.visits, b.buckets]));
+        const joint: Banded = banded.map(b => ({ visits: b.visits, buckets: cut.get(b.visits) ?? b.buckets }));
+        const was = monthOf(banded), now = monthOf(joint);
+        // Shorter, and the weeks no less even than they were (or within the evenness a day is held to).
+        if (now.km <= was.km * 1.02 && now.spread <= Math.max(was.spread + 0.02, 2 * dayLoadTolerance)) {
+          alignedDays++; alignedSavedKm += was.km - now.km; banded = joint;
+        }
       }
     }
     bandedByGroup.push(banded);
   }
+  if (alignedDays > 0) console.log(`[weeks] ${rep.name}: ${alignedDays} of ${dayGroups} weekdays have their frequencies cut together, ${alignedSavedKm.toFixed(1)} km a month shorter`);
   return emitMonth(rep, bandedByGroup, repOutlets, { isPocket: d => pocketGroups.has(d) });
 }
 
@@ -3569,12 +3653,35 @@ function emitMonth(
     const inTwoGroups = new Set<string>();
     for (const o of repOutlets) if (membershipsFor(o.visitFrequency ?? 1, repeats).length > 1) inTwoGroups.add(o.id);
     const road = getDistanceMode() === 'road';
+    // A day measured for real is timed leg by leg (the road server's times,
+    // or town speed across town and open road between towns). A day being
+    // tried one outlet larger or smaller has no stop order yet: its driving
+    // is taken at the pace of the day as it stands (`like`), so a day of
+    // villages is not priced as if it crawled between them at town speed.
+    const between = (tour: Outlet[], km: number) =>
+      dayMinutes(0, km, DEFAULT_WORKDAY, road ? km : undefined, routeRoadMinutes(tour) ?? undefined, null, straightLegs(tour)).between;
+    const paces = new WeakMap<Outlet[], number>();
+    const paceOf = (like: Outlet[]) => {
+      let pace = paces.get(like);
+      if (pace === undefined) {
+        let km = 0;
+        for (let i = 1; i < like.length; i++) km += geoDist(like[i - 1].latitude, like[i - 1].longitude, like[i].latitude, like[i].longitude);
+        pace = km > 0.05 ? between(like, km) / km : NaN;
+        paces.set(like, pace);
+      }
+      return pace;
+    };
     const relief = relieveOverloadedDays<Outlet>({
       groups: bandedByGroup,
       repeats,
       dist: (a, b) => geoDist(a.latitude, a.longitude, b.latitude, b.longitude),
       callMinutes: o => callMinutesFor(o, 15, true),
-      dayMinutes: (call, km, tour) => dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, tour ? routeRoadMinutes(tour) : undefined).total,
+      dayMinutes: (call, km, tour, like) => {
+        if (tour) return dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, routeRoadMinutes(tour) ?? undefined, null, straightLegs(tour)).total;
+        const flat = dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined);
+        const pace = like && like.length > 1 ? paceOf(like) : NaN;
+        return Number.isFinite(pace) ? flat.total - flat.between + km * pace : flat.total;
+      },
       order: stops => optimizeRoute(stops),
       shiftMinutes: DEFAULT_WORKDAY.shiftMinutes,
       visitsBand: balanceBy === 'visits' && dayVisitsMin > 0 && dayVisitsMax > 0 ? { min: dayVisitsMin, max: dayVisitsMax } : null,
@@ -3588,6 +3695,7 @@ function emitMonth(
       },
     });
     if (opts.out) opts.out.relief = relief;
+    monthShiftByRep.set(rep.id, { over: relief.overAfter, longest: relief.longestAfter });
     if (opts.restoreBand && (relief.moves > 0 || relief.outOfBandBefore > 0)) {
       console.log(`[keep-days] ${rep.name}: ${relief.moves} outlet${relief.moves === 1 ? '' : 's'} changed day to repair the month (${relief.outOfBandBefore} -> ${relief.outOfBandAfter} days left short or outside the band by the edit, ${relief.overBefore} -> ${relief.overAfter} over the shift)`);
     } else if (relief.moves > 0) {
@@ -3709,7 +3817,7 @@ function monthBaseline(rep: Rep, stored: Schedule[], byId: Map<string, Outlet>):
     if (stops.length === 0) continue;
     const call = stops.reduce((t, o) => t + callMinutesFor(o, 15, true), 0);
     const km = s.totalDistance ?? calculateTotalDistance(stops);
-    out.set(`${at.group}:${at.repeat - 1}`, { visits: stops.length, minutes: dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, s.driveMinutes ?? undefined).total });
+    out.set(`${at.group}:${at.repeat - 1}`, { visits: stops.length, minutes: dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, s.driveMinutes ?? undefined, null, straightLegs(stops)).total });
   }
   return out;
 }
@@ -3731,7 +3839,7 @@ function monthIssues(cells: { outletIds: unknown; totalDistance?: number | null;
     if (stops.length === 0) continue;
     const call = stops.reduce((s, o) => s + callMinutesFor(o, 15, true), 0);
     const km = c.totalDistance ?? calculateTotalDistance(stops);
-    const minutes = dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, c.driveMinutes ?? undefined).total;
+    const minutes = dayMinutes(call, km, DEFAULT_WORKDAY, road ? km : undefined, c.driveMinutes ?? undefined, null, straightLegs(stops)).total;
     const over = Math.max(0, minutes - DEFAULT_WORKDAY.shiftMinutes - 15) / 15;
     const gap = banded ? Math.max(0, dayVisitsMin - stops.length, stops.length - dayVisitsMax) : 0;
     issues += over * over + gap * gap;
@@ -6360,6 +6468,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // the nearest territory border, and cut the days again for the reps that
       // changed. One pass; it is bounded, and it only ever moves an outlet to
       // the territory whose outlets are nearest to it.
+      //
+      // A re-cut is not always the better month. Measured on fifteen real
+      // outlet lists, in four of them this pass filled a short day and left
+      // days over the shift that were not there before (0 -> 4 in one, a rep
+      // from no day over to eight in another): the days are cut afresh for
+      // the new territory, and nothing compared them with the ones they
+      // replaced. So each group of reps that exchanged outlets is now judged
+      // on what the exchange did: fewer days over the shift; or as many, no
+      // more outlets inside another rep's area, and less outside the band.
+      // Otherwise the group gets its territories and days back, and is left
+      // alone for the rest of the pass.
       {
         const wd = Math.max(1, workingWeek.length);
         // The floor and ceiling the days are actually cut to. When the volume
@@ -6398,12 +6517,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
         };
         // Two passes: the first re-cut usually lands within an outlet or two,
         // and the second closes it. Each pass is bounded by what it measures.
+        const settled = new Set<number>();   // reps whose exchange was undone: their territories stand
+        const overOf = (i: number) => monthShiftByRep.get(allReps[i].id)?.over ?? 0;
         for (let pass = 0; pass < 2; pass++) {
         const stats = allReps.map((_, i) => measure(i));
-        const anyShort = stats.some(x => x.short > 0);
-        const anyExcess = stats.some(x => x.excess > 0);
+        const anyShort = stats.some((x, i) => !settled.has(i) && x.short > 0);
+        const anyExcess = stats.some((x, i) => !settled.has(i) && x.excess > 0);
         if (!anyShort && !anyExcess) break;
         {
+          const before = allReps.map((r, i) => ({
+            outlets: (repOutletGroups[i] || []).slice(), built: built[i], pockets: pocketCellsByRep.get(r.id),
+            shift: monthShiftByRep.get(r.id), over: overOf(i), offBand: stats[i].short + stats[i].excess,
+          }));
+          // Reps that exchanged outlets, directly or through a third, stand or fall together.
+          const group = allReps.map((_, i) => i);
+          const groupOf = (i: number): number => { while (group[i] !== i) { group[i] = group[group[i]]; i = group[i]; } return i; };
           console.log(`[feedback] day cuts vs territories: ${allReps.map((r, i) => `${r.name} short ${stats[i].short} / excess ${stats[i].excess} / room ${stats[i].room}`).join('; ')}`);
           const touched = new Set<number>();
           const reach = (maxHopKm > 0 ? maxHopKm : 4) * 2;
@@ -6425,16 +6553,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
           const move = (from: number, to: number) => {
             const { k, d } = nearestBorderOutlet(from, to);
             if (k < 0 || d > reach) return false;
+            // Only across a border the two reps share. In a dense city twice
+            // the hop limit spans several territories, and the nearest outlet
+            // of a rep three territories away was handed over as an enclave:
+            // its new owner's area then lay over everything in between.
+            const border = repOutletGroups[from][k];
+            for (let j = 0; j < allReps.length; j++) {
+              if (j === from || j === to) continue;
+              for (const m of repOutletGroups[j] || []) if (geoDist(border.latitude, border.longitude, m.latitude, m.longitude) < d) return false;
+            }
             const [o] = repOutletGroups[from].splice(k, 1);
             repOutletGroups[to].push(o);
             touched.add(from);
             touched.add(to);
+            group[groupOf(from)] = groupOf(to);
             return true;
           };
           // Starved cores pull from the nearest neighbour with excess, else room.
           for (let to = 0; to < allReps.length; to++) {
+            if (settled.has(to)) continue;
             for (let n = 0; n < stats[to].short; n++) {
-              const donors = allReps.map((_, j) => j).filter(j => j !== to && (stats[j].excess > 0 || stats[j].room > 0))
+              const donors = allReps.map((_, j) => j).filter(j => j !== to && !settled.has(j) && (stats[j].excess > 0 || stats[j].room > 0))
                 .sort((x, y) => (stats[y].excess > 0 ? 1 : 0) - (stats[x].excess > 0 ? 1 : 0) || nearestBorderOutlet(x, to).d - nearestBorderOutlet(y, to).d);
               const from = donors.find(j => move(j, to));
               if (from === undefined) break;
@@ -6444,8 +6583,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
           // Overflowing cores push to the nearest neighbour with room.
           for (let from = 0; from < allReps.length; from++) {
+            if (settled.has(from)) continue;
             for (let n = 0; n < stats[from].excess; n++) {
-              const takers = allReps.map((_, j) => j).filter(j => j !== from && stats[j].room > 0)
+              const takers = allReps.map((_, j) => j).filter(j => j !== from && !settled.has(j) && stats[j].room > 0)
                 .sort((x, y) => nearestBorderOutlet(from, x).d - nearestBorderOutlet(from, y).d);
               const to = takers.find(j => move(from, j));
               if (to === undefined) break;
@@ -6454,10 +6594,40 @@ export async function registerRoutes(app: Express): Promise<Server> {
             }
           }
           for (const i of Array.from(touched)) {
-            built[i] = repOutletGroups[i].length > 0 ? await buildAnchorAwareSchedulesFromZones(allReps[i], [repOutletGroups[i]]) : [];
+            if (repOutletGroups[i].length > 0) built[i] = await buildAnchorAwareSchedulesFromZones(allReps[i], [repOutletGroups[i]]);
+            else { built[i] = []; monthShiftByRep.delete(allReps[i].id); pocketCellsByRep.delete(allReps[i].id); }
           }
-          if (touched.size > 0) console.log(`[feedback] pass ${pass + 1}: territories adjusted and days re-cut for ${Array.from(touched).map(i => allReps[i].name).join(', ')}`);
-          if (touched.size === 0) break;
+          const members = new Map<number, number[]>();
+          for (const i of Array.from(touched)) { const g = groupOf(i); members.set(g, [...(members.get(g) ?? []), i]); }
+          const kept: number[] = [], undone: number[] = [];
+          // Outlets lying inside another rep's area, with the given reps' territories as they were or as they are.
+          const intruders = (asWas: Set<number>) => {
+            const areas = allReps.map((_, i) => ((asWas.has(i) ? before[i].outlets : repOutletGroups[i]) || [])
+              .filter(o => o.geoStatus !== 'offset').map(o => [o.longitude, o.latitude, o.id] as [number, number, string]));
+            return Math.round(overlapShare(areas) * areas.reduce((n, a) => n + a.length, 0));
+          };
+          members.forEach(reps => {
+            const sum = (f: (i: number) => number) => reps.reduce((n, i) => n + f(i), 0);
+            const now = reps.map(i => measure(i));
+            const overWas = sum(i => before[i].over), overNow = sum(overOf);
+            const offWas = sum(i => before[i].offBand), offNow = now.reduce((n, x) => n + x.short + x.excess, 0);
+            const insideWas = intruders(new Set(reps)), insideNow = intruders(new Set());
+            // Days over the shift come first: taking eight of them off a rural team is worth nine outlets
+            // on the wrong side of a border. But never an enclave - more than one outlet in a hundred.
+            const enclave = insideNow > insideWas + Math.round(0.01 * sum(i => repOutletGroups[i].length));
+            if (!enclave && (overNow < overWas || (overNow === overWas && insideNow <= insideWas && offNow < offWas))) { kept.push(...reps); return; }
+            for (const i of reps) {
+              const id = allReps[i].id, was = before[i];
+              repOutletGroups[i] = was.outlets; built[i] = was.built;
+              if (was.pockets) pocketCellsByRep.set(id, was.pockets); else pocketCellsByRep.delete(id);
+              if (was.shift) monthShiftByRep.set(id, was.shift); else monthShiftByRep.delete(id);
+              settled.add(i);
+            }
+            undone.push(...reps);
+            console.log(`[feedback] pass ${pass + 1}: exchange between ${reps.map(i => allReps[i].name).join(', ')} undone (days over the shift ${overWas} -> ${overNow}, outlets outside the band ${offWas} -> ${offNow}, inside another rep's area ${insideWas} -> ${insideNow})`);
+          });
+          if (kept.length > 0) console.log(`[feedback] pass ${pass + 1}: territories adjusted and days re-cut for ${kept.map(i => allReps[i].name).join(', ')}`);
+          if (kept.length === 0) break;
         }
         }
       }
@@ -6981,7 +7151,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // The drive from the fixed start point and back to the fixed end point, when the rep has them.
       const ends = endsByRep.get(s.repId) ?? null;
       const fixed = shownAccess(s, ends, stops, road);
-      const t = dayMinutes(call, straight, DEFAULT_WORKDAY, roadKm, road ? s.driveMinutes : undefined, fixed?.access);
+      const t = dayMinutes(call, straight, DEFAULT_WORKDAY, roadKm, road ? s.driveMinutes : undefined, fixed?.access, legs.slice(1));
       return {
         repId: s.repId, week: s.week, dayOfWeek: s.dayOfWeek, date: dateOf(s.week, s.dayOfWeek),
         calls: stops.length, km: Math.round(((roadKm ?? straight) + (fixed?.startKm ?? 0) + (fixed?.endKm ?? 0)) * 10) / 10,

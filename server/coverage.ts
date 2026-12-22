@@ -30,7 +30,7 @@
  * Pure and deterministic: outlets, places, population cells and the
  * workday model come in.
  */
-import { DEFAULT_WORKDAY, kthNeighbourKm, type WorkdayModel } from "./rtm";
+import { DEFAULT_WORKDAY, travelPerVisit, type WorkdayModel } from "./rtm";
 import type { Place } from "./places";
 import type { PopulationCell } from "./population";
 
@@ -109,7 +109,6 @@ export interface CoverageInput {
   coverAllFrom?: number;
 }
 
-const HOP_CAP_KM = 6;        // driving between calls is counted up to this, as in the blueprint
 const LINK_KM = 1.0;         // outlets nearer than this are one built-up area
 const MERGE_KM = 3;          // a hamlet joins the town this near
 const VILLAGE_LINK_KM = 6;   // villages this near each other are one run
@@ -159,10 +158,11 @@ export function planCoverage(inp: CoverageInput): CoveragePlan {
   const lat0 = os.reduce((s, o) => s + o.latitude, 0) / n, lng0 = os.reduce((s, o) => s + o.longitude, 0) / n;
   const kx = 111 * Math.max(0.2, Math.cos((lat0 * Math.PI) / 180));
   const toX = (lng: number) => (lng - lng0) * kx, toY = (lat: number) => (lat - lat0) * 111;
-  const nn = kthNeighbourKm(os, 2);
+  // Driving between calls, as the blueprint counts it: from a neighbour visited the same week.
+  const drive = travelPerVisit(os, 4, wd);
   const pts: Pt[] = os.map((o, i) => {
     const vf = Math.max(1, o.visitFrequency || 1), call = vf * Math.max(1, o.callMinutes);
-    const travel = vf * (Math.min(nn[i] ?? 0, HOP_CAP_KM) * wd.detourFactor / wd.speedKmh) * 60;
+    const travel = vf * drive.minutes[i];
     return { i, x: toX(o.longitude), y: toY(o.latitude), w: call + travel, call, travel, vf };
   });
   const px = pts.map(p => p.x), py = pts.map(p => p.y);
